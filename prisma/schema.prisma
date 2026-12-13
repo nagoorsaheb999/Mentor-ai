@@ -1,0 +1,69 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mongodb"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id              String            @id @default(auto()) @map("_id") @db.ObjectId
+  email           String            @unique
+  password        String
+  name            String
+  jobRole         String
+  experienceLevel String
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+  sessions        Session[]
+  mockTests       MockTestAttempt[]
+}
+
+model Session {
+  id            String    @id @default(auto()) @map("_id") @db.ObjectId
+  userId        String    @db.ObjectId
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  interviewType String
+  status        String    @default("active")
+  startedAt     DateTime  @default(now())
+  endedAt       DateTime?
+  transcript    Json      @default("[]")
+  feedback      Feedback?
+
+  @@index([userId])
+}
+
+model Feedback {
+  id                  String   @id @default(auto()) @map("_id") @db.ObjectId
+  sessionId           String   @unique @db.ObjectId
+  session             Session  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  overallScore        Float
+  communicationScore  Float
+  technicalScore      Float
+  problemSolvingScore Float
+  confidenceScore     Float
+  strengths           Json
+  weaknesses          Json
+  recommendations     Json
+  questionBreakdown   Json
+  createdAt           DateTime @default(now())
+}
+
+model MockTestAttempt {
+  id             String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId         String   @db.ObjectId
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  topic          String
+  difficulty     String
+  totalQuestions Int
+  correctCount   Int
+  scorePercent   Int
+  elapsedSeconds Int
+  questions      Json     @default("[]")
+  answers        Json     @default("{}")
+  createdAt      DateTime @default(now())
+
+  @@index([userId])
+}
+
