@@ -68,6 +68,22 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
   return win.SpeechRecognition || win.webkitSpeechRecognition || null;
 }
 
+function getPreferredEnglishLocale(): string {
+  if (typeof window === 'undefined') return 'en-US';
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+    if (tz.includes('Kolkata') || tz.includes('Calcutta')) {
+      return 'en-IN';
+    }
+  } catch {
+    // Ignore
+  }
+  if (typeof navigator !== 'undefined' && navigator.language?.startsWith('en-')) {
+    return navigator.language;
+  }
+  return 'en-US';
+}
+
 function cleanLiveText(text: string): string {
   return text
     .replace(/\b(uh+|um+|ah+|er+)\b[,.]?/gi, ' ')
@@ -711,6 +727,10 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
 
         const formData = new FormData();
         formData.append('audio', partialBlob, 'live.webm');
+        const lastAiMsg = [...messagesRef.current].reverse().find((m) => m.role === 'assistant');
+        if (lastAiMsg?.content) {
+          formData.append('context', lastAiMsg.content);
+        }
         const res = await fetch('/api/gemini/transcribe', {
           method: 'POST',
           headers: { Authorization: `Bearer ${token}` },
@@ -770,6 +790,10 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
         updateStatus('thinking');
         const formData = new FormData();
         formData.append('audio', blob, 'speech.webm');
+        const lastAiMsg = [...messagesRef.current].reverse().find((m) => m.role === 'assistant');
+        if (lastAiMsg?.content) {
+          formData.append('context', lastAiMsg.content);
+        }
         const res = await fetch('/api/gemini/transcribe', {
           method: 'POST',
           headers: { Authorization: `Bearer ${token}` },
@@ -844,7 +868,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
     recognition.continuous = true;
     recognition.interimResults = true;
     recognition.maxAlternatives = 1;
-    recognition.lang = 'en-US';
+    recognition.lang = getPreferredEnglishLocale();
     recognitionRef.current = recognition;
 
     recognition.onresult = (event: SpeechRecognitionEventLike) => {

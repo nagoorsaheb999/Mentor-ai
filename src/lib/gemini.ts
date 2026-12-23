@@ -3,6 +3,7 @@ import { extractTokenFromHeader, verifyToken, JWTPayload } from '@/lib/jwt';
 
 export const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 export const GEMINI_CHAT_MODEL = 'gemini-2.5-flash';
+export const GEMINI_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
 export const GEMINI_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 
 export function getGeminiApiKey(): string {
