@@ -89,9 +89,14 @@ function getPreferredEnglishLocale(): string {
 function cleanLiveText(text: string): string {
   return text
     .replace(/\b(uh+|um+|ah+|er+)\b[,.]?/gi, ' ')
+    .replace(/\b(\w+\s+\w+)(?:\s+\1\b)+/gi, '$1')
     .replace(/\b(\w+)(?:\s+\1\b)+/gi, '$1')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function stripWelcomeBackPrefix(text: string): string {
+  return text.replace(/^\s*welcome\s+back[^!.?]*[!.?]\s*/i, '').trim() || text.trim();
 }
 
 function isUserGoodbye(text: string): boolean {
@@ -660,7 +665,10 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
               content: '(Candidate is ready to continue.)',
             };
           }
-          messagesRef.current.push({ role: 'assistant', content: finalReply });
+          messagesRef.current.push({
+            role: 'assistant',
+            content: stripWelcomeBackPrefix(finalReply),
+          });
           void persistTranscriptEntry('ai', finalReply);
 
           const lower = finalReply.toLowerCase();
@@ -1240,10 +1248,13 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
 
         if (priorEntries && priorEntries.length > 0) {
           setTranscript(priorEntries);
-          messagesRef.current = priorEntries.map((e) => ({
-            role: e.role === 'assistant' ? 'assistant' : 'user',
-            content: e.transcript || e.text,
-          }));
+          messagesRef.current = priorEntries.map((e) => {
+            const raw = e.transcript || e.text;
+            return {
+              role: e.role === 'assistant' ? 'assistant' : 'user',
+              content: e.role === 'assistant' ? stripWelcomeBackPrefix(raw) : raw,
+            };
+          });
           await requestAIReply(
             `I am back to resume the interview from where we left off. Say "Welcome back ${candidateName}!" ONCE right now and continue with the next relevant question. Do NOT say "Welcome back" in future turns.`,
             { hideFromTranscript: true }
