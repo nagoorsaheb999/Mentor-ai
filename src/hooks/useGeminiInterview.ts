@@ -180,6 +180,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
   const lastLiveChunkCountRef = useRef(0);
   const isLiveTranscribingRef = useRef(false);
   const latestLiveTranscriptRef = useRef('');
+  const turnIdRef = useRef(0);
   const voiceDetectedAtRef = useRef<number | null>(null);
   const committedUserTextRef = useRef('');
   const sessionFinalRef = useRef('');
@@ -348,6 +349,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
   }, []);
 
   const stopListening = useCallback(() => {
+    turnIdRef.current += 1;
     if (listenDelayTimerRef.current) {
       clearTimeout(listenDelayTimerRef.current);
       listenDelayTimerRef.current = null;
@@ -695,12 +697,12 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
       } finally {
         isProcessingTurnRef.current = false;
         if (isCallActiveRef.current && !isPausedRef.current) {
-          // Small 250ms echo-guard delay before opening mic after Alex finishes speaking
+          // 450ms echo-guard delay before opening mic after Alex finishes speaking
           listenDelayTimerRef.current = setTimeout(() => {
             if (isCallActiveRef.current && !isPausedRef.current) {
               startListeningRef.current();
             }
-          }, 250);
+          }, 450);
         }
       }
     },
@@ -803,15 +805,18 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
       if (e.data.size > 0) audioChunksRef.current.push(e.data);
     };
 
-      // Fast 500ms live transcription loop so user speech streams into Live Transcript while talking
+    const myTurnId = turnIdRef.current;
+
+    // Fast 500ms live transcription loop (only runs once real voice is detected and guarded by turnId)
     liveTranscribeTimerRef.current = setInterval(async () => {
       if (
+        myTurnId !== turnIdRef.current ||
         !isCallActiveRef.current ||
         isPausedRef.current ||
         statusRef.current !== 'listening' ||
         isProcessingTurnRef.current ||
         isLiveTranscribingRef.current ||
-        audioChunksRef.current.length < 2 ||
+        !hasSpokenInTurnRef.current ||
         audioChunksRef.current.length <= lastLiveChunkCountRef.current
       ) {
         return;
@@ -825,7 +830,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
 
       try {
         const partialBlob = new Blob(audioChunksRef.current, { type: mimeType });
-        if (partialBlob.size < 1000) return;
+        if (partialBlob.size < 2500) return;
 
         const formData = new FormData();
         formData.append('audio', partialBlob, 'live.webm');
@@ -838,6 +843,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
           headers: { Authorization: `Bearer ${token}` },
           body: formData,
         });
+        if (myTurnId !== turnIdRef.current) return;
         if (res.status === 404 || res.status === 401) {
           if (liveTranscribeTimerRef.current) {
             clearInterval(liveTranscribeTimerRef.current);
@@ -847,6 +853,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
         }
         if (res.ok && statusRef.current === 'listening' && !isProcessingTurnRef.current) {
           const data = await res.json();
+          if (myTurnId !== turnIdRef.current) return;
           if (data.text && data.text.trim()) {
             const clean = data.text.trim();
             latestLiveTranscriptRef.current = clean;
@@ -865,7 +872,12 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
         clearInterval(liveTranscribeTimerRef.current);
         liveTranscribeTimerRef.current = null;
       }
-      if (!isCallActiveRef.current || isProcessingTurnRef.current || isPausedRef.current) {
+      if (
+        myTurnId !== turnIdRef.current ||
+        !isCallActiveRef.current ||
+        isProcessingTurnRef.current ||
+        isPausedRef.current
+      ) {
         return;
       }
 

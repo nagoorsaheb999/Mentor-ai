@@ -32,8 +32,8 @@ export async function POST(req: NextRequest) {
     const apiKey = getGeminiApiKey();
 
     const promptText = context
-      ? `Transcribe the candidate's spoken English interview answer accurately into clean, natural, well-punctuated text. Remove filler noises ("uh", "um", "ah") and accidental word repetitions. Interview context (last question asked): "${context.slice(0, 300)}". Return ONLY the clean transcript text with no extra commentary. If there is no clear speech, return an empty string.`
-      : 'Transcribe the spoken English interview answer accurately into clean, natural, well-punctuated text. Remove filler noises ("uh", "um", "ah") and accidental word repetitions. Return ONLY the clean transcript text with no extra commentary. If there is no clear speech, return an empty string.';
+      ? `Transcribe ONLY clearly spoken English words from the candidate in this audio into clean, well-punctuated text. Remove filler noises ("uh", "um", "ah") and repeated stutters. If the audio contains only silence, breathing, or background noise, return an empty string "". Do NOT guess or hallucinate words. Interview context: "${context.slice(0, 250)}". Return ONLY the transcript text.`
+      : 'Transcribe ONLY clearly spoken English words in this audio into clean, well-punctuated text. Remove filler noises ("uh", "um", "ah") and repeated stutters. If the audio contains only silence, breathing, or background noise, return an empty string "". Do NOT guess or hallucinate words. Return ONLY the transcript text.';
 
     const callModel = async (modelName: string) => {
       const url = `${GEMINI_API_BASE}/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`;
