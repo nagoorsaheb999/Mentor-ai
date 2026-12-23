@@ -795,7 +795,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
       if (e.data.size > 0) audioChunksRef.current.push(e.data);
     };
 
-    // Fast 900ms live transcription loop so user speech appears in Live Transcript right away
+      // Fast 500ms live transcription loop so user speech streams into Live Transcript while talking
     liveTranscribeTimerRef.current = setInterval(async () => {
       if (
         !isCallActiveRef.current ||
@@ -803,7 +803,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
         statusRef.current !== 'listening' ||
         isProcessingTurnRef.current ||
         isLiveTranscribingRef.current ||
-        !hasSpokenInTurnRef.current ||
+        audioChunksRef.current.length < 2 ||
         audioChunksRef.current.length <= lastLiveChunkCountRef.current
       ) {
         return;
@@ -850,7 +850,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
       } finally {
         isLiveTranscribingRef.current = false;
       }
-    }, 600);
+    }, 500);
 
     recorder.onstop = async () => {
       if (liveTranscribeTimerRef.current) {
@@ -1131,7 +1131,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
         if (level > 14 && !hasSpokenInTurnRef.current) {
           if (!voiceDetectedAtRef.current) {
             voiceDetectedAtRef.current = Date.now();
-          } else if (Date.now() - voiceDetectedAtRef.current > 1500) {
+          } else if (Date.now() - voiceDetectedAtRef.current > 2500) {
             const deadRec = recognitionRef.current;
             recognitionRef.current = null;
             deadRec.onresult = null;
@@ -1185,7 +1185,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
         experienceLevel,
         interviewType: interviewType as 'behavioral' | 'technical' | 'systemDesign' | 'hr',
       }) +
-      `\n\nSTUDENT COACHING MODE:\n• Be encouraging, supportive, and helpful for a student practicing for interviews.\n• If the student asks for a hint or seems stuck, give a brief 1-2 sentence guiding hint without giving away the full answer.\n• If the student says goodbye, "bye", or asks to wrap up/end the interview, respond neatly in 1-2 warm sentences thanking them for their time and wishing them the best—do NOT ask another question.`,
+      `\n\nSTUDENT COACHING MODE:\n• Be encouraging, supportive, and helpful for a student practicing for interviews.\n• If the student asks for a hint or seems stuck, give a brief 1-2 sentence guiding hint without giving away the full answer.\n• If the student says goodbye, "bye", or asks to wrap up/end the interview, respond neatly in 1-2 warm sentences thanking them for their time and wishing them the best—do NOT ask another question.\n• NEVER say "Welcome back" after the candidate answers a question.`,
     []
   );
 
