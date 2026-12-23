@@ -25,7 +25,8 @@ export async function POST(req: NextRequest) {
     }
 
     const base64Audio = Buffer.from(arrayBuffer).toString('base64');
-    const mimeType = audioFile.type || 'audio/webm';
+    const rawMime = audioFile.type || 'audio/webm';
+    const mimeType = rawMime.split(';')[0].trim() || 'audio/webm';
     const apiKey = getGeminiApiKey();
 
     const geminiUrl = `${GEMINI_API_BASE}/models/${GEMINI_CHAT_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
@@ -52,6 +53,9 @@ export async function POST(req: NextRequest) {
         generationConfig: {
           temperature: 0.1,
           maxOutputTokens: 500,
+          thinkingConfig: {
+            thinkingBudget: 0,
+          },
         },
       }),
     });

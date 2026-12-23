@@ -141,6 +141,10 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
 
   const silenceTimerRef = useRef<NodeJS.Timeout | null>(null);
   const listenDelayTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const liveTranscribeTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const lastLiveChunkCountRef = useRef(0);
+  const isLiveTranscribingRef = useRef(false);
+  const voiceDetectedAtRef = useRef<number | null>(null);
   const committedUserTextRef = useRef('');
   const sessionFinalRef = useRef('');
   const sessionInterimRef = useRef('');
@@ -263,10 +267,15 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
       clearTimeout(listenDelayTimerRef.current);
       listenDelayTimerRef.current = null;
     }
+    if (liveTranscribeTimerRef.current) {
+      clearInterval(liveTranscribeTimerRef.current);
+      liveTranscribeTimerRef.current = null;
+    }
     if (silenceTimerRef.current) {
       clearTimeout(silenceTimerRef.current);
       silenceTimerRef.current = null;
     }
+    voiceDetectedAtRef.current = null;
     if (recognitionRef.current) {
       recognitionRef.current.onresult = null;
       recognitionRef.current.onend = null;
@@ -452,7 +461,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
   const startListeningRef = useRef<() => void>(() => {});
 
   const requestAIReply = useCallback(
-    async (userMessage?: string) => {
+    async (userMessage?: string, options?: { hideFromTranscript?: boolean }) => {
       if (!isCallActiveRef.current || isProcessingTurnRef.current || isPausedRef.current) {
         return;
       }
@@ -474,8 +483,10 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
           pendingEndAfterReplyRef.current = true;
         }
         messagesRef.current.push({ role: 'user', content: cleanUser });
-        upsertLiveTranscript('user', cleanUser, 'final');
-        void persistTranscriptEntry('candidate', cleanUser);
+        if (!options?.hideFromTranscript) {
+          upsertLiveTranscript('user', cleanUser, 'final');
+          void persistTranscriptEntry('candidate', cleanUser);
+        }
       }
 
       abortControllerRef.current = new AbortController();
@@ -631,7 +642,14 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
     const stream = streamRef.current;
     if (!stream || !isCallActiveRef.current || isPausedRef.current) return;
 
+    if (liveTranscribeTimerRef.current) {
+      clearInterval(liveTranscribeTimerRef.current);
+      liveTranscribeTimerRef.current = null;
+    }
+
     audioChunksRef.current = [];
+    lastLiveChunkCountRef.current = 0;
+    isLiveTranscribingRef.current = false;
     hasSpokenInTurnRef.current = false;
 
     const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
@@ -645,7 +663,55 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
       if (e.data.size > 0) audioChunksRef.current.push(e.data);
     };
 
+    // Periodic live transcription every 2.2s so user speech appears in Live Transcript in real time
+    liveTranscribeTimerRef.current = setInterval(async () => {
+      if (
+        !isCallActiveRef.current ||
+        isPausedRef.current ||
+        statusRef.current !== 'listening' ||
+        isProcessingTurnRef.current ||
+        isLiveTranscribingRef.current ||
+        !hasSpokenInTurnRef.current ||
+        audioChunksRef.current.length <= lastLiveChunkCountRef.current
+      ) {
+        return;
+      }
+
+      const token = getToken();
+      if (!token) return;
+
+      isLiveTranscribingRef.current = true;
+      lastLiveChunkCountRef.current = audioChunksRef.current.length;
+
+      try {
+        const partialBlob = new Blob(audioChunksRef.current, { type: mimeType });
+        if (partialBlob.size < 1500) return;
+
+        const formData = new FormData();
+        formData.append('audio', partialBlob, 'live.webm');
+        const res = await fetch('/api/gemini/transcribe', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+          body: formData,
+        });
+        if (res.ok && statusRef.current === 'listening' && !isProcessingTurnRef.current) {
+          const data = await res.json();
+          if (data.text && data.text.trim()) {
+            upsertLiveTranscript('user', data.text.trim(), 'partial');
+          }
+        }
+      } catch {
+        // Ignore transient live chunk errors
+      } finally {
+        isLiveTranscribingRef.current = false;
+      }
+    }, 2200);
+
     recorder.onstop = async () => {
+      if (liveTranscribeTimerRef.current) {
+        clearInterval(liveTranscribeTimerRef.current);
+        liveTranscribeTimerRef.current = null;
+      }
       if (!isCallActiveRef.current || isProcessingTurnRef.current || isPausedRef.current) {
         return;
       }
@@ -683,7 +749,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
     };
 
     recorder.start(250);
-  }, [getToken, requestAIReply, updateStatus]);
+  }, [getToken, requestAIReply, updateStatus, upsertLiveTranscript]);
 
   const startListening = useCallback(() => {
     if (!isCallActiveRef.current || isProcessingTurnRef.current || isPausedRef.current) {
@@ -852,6 +918,33 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
       const level = isMutedRef.current ? 0 : Math.min(100, Math.round((avg / 128) * 100));
       setMicLevel(level);
 
+      // If SpeechRecognition is active but silent while mic clearly detects voice for >2.5s,
+      // auto-switch to MediaRecorder + Gemini live transcription!
+      if (recognitionRef.current && statusRef.current === 'listening' && !isMutedRef.current) {
+        if (level > 14 && !hasSpokenInTurnRef.current) {
+          if (!voiceDetectedAtRef.current) {
+            voiceDetectedAtRef.current = Date.now();
+          } else if (Date.now() - voiceDetectedAtRef.current > 2500) {
+            speechRecUnsupportedRef.current = true;
+            const deadRec = recognitionRef.current;
+            recognitionRef.current = null;
+            deadRec.onresult = null;
+            deadRec.onend = null;
+            deadRec.onerror = null;
+            try {
+              deadRec.abort();
+            } catch {
+              // Ignore
+            }
+            voiceDetectedAtRef.current = null;
+            startFallbackRecorder();
+            hasSpokenInTurnRef.current = true;
+          }
+        } else if (hasSpokenInTurnRef.current) {
+          voiceDetectedAtRef.current = null;
+        }
+      }
+
       if (!recognitionRef.current && statusRef.current === 'listening' && !isMutedRef.current) {
         if (level > 12) {
           hasSpokenInTurnRef.current = true;
@@ -872,7 +965,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
     };
 
     rafRef.current = requestAnimationFrame(tick);
-  }, []);
+  }, [startFallbackRecorder]);
 
   const buildFullSystemPrompt = useCallback(
     (jobRole: string, interviewType: string, candidateName: string, experienceLevel: string) =>
@@ -941,7 +1034,8 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
             content: e.transcript || e.text,
           }));
           await requestAIReply(
-            `I am back to resume the interview from where we left off. Please welcome me back warmly as ${candidateName} and continue with the next relevant question or follow-up.`
+            `I am back to resume the interview from where we left off. Please welcome me back warmly as ${candidateName} and continue with the next relevant question or follow-up.`,
+            { hideFromTranscript: true }
           );
         } else {
           setTranscript([]);
@@ -990,7 +1084,8 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
       unlockSpeechSynthesis();
       updateStatus('thinking');
       await requestAIReply(
-        `I have resumed the interview. Please greet me with "Welcome back${candidateName ? ` ${candidateName}` : ''}!" and smoothly continue from where we paused.`
+        `I have resumed the interview. Please greet me with "Welcome back${candidateName ? ` ${candidateName}` : ''}!" and smoothly continue from where we paused.`,
+        { hideFromTranscript: true }
       );
     },
     [requestAIReply, unlockSpeechSynthesis, updateStatus]
@@ -1028,7 +1123,8 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
     }
     stopAudioPlayback();
     await requestAIReply(
-      'I am a bit stuck on this question. Could you give me a small hint to point me in the right direction?'
+      'I am a bit stuck on this question. Could you give me a small hint to point me in the right direction?',
+      { hideFromTranscript: true }
     );
   }, [requestAIReply, stopAudioPlayback]);
 
