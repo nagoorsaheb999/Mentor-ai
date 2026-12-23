@@ -167,6 +167,9 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
   const noSpeechNudgeTimerRef = useRef<NodeJS.Timeout | null>(null);
   const listenDelayTimerRef = useRef<NodeJS.Timeout | null>(null);
   const liveTranscribeTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const userWordRevealTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const userTargetTextRef = useRef('');
+  const userDisplayedWordCountRef = useRef(0);
   const lastLiveChunkCountRef = useRef(0);
   const isLiveTranscribingRef = useRef(false);
   const latestLiveTranscriptRef = useRef('');
@@ -234,9 +237,8 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
     [getToken, sessionId]
   );
 
-  const upsertLiveTranscript = useCallback(
-    (role: 'assistant' | 'user', text: string, transcriptType: 'partial' | 'final') => {
-      const clean = role === 'user' ? cleanLiveText(text) : text.trim();
+  const applyLiveTranscript = useCallback(
+    (role: 'assistant' | 'user', clean: string, transcriptType: 'partial' | 'final') => {
       if (!clean) return;
 
       setTranscript((prev) => {
@@ -278,6 +280,53 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
     []
   );
 
+  const upsertLiveTranscript = useCallback(
+    (role: 'assistant' | 'user', text: string, transcriptType: 'partial' | 'final') => {
+      const clean = role === 'user' ? cleanLiveText(text) : text.trim();
+      if (!clean) return;
+
+      if (role === 'assistant' || transcriptType === 'final') {
+        if (role === 'user') {
+          if (userWordRevealTimerRef.current) {
+            clearInterval(userWordRevealTimerRef.current);
+            userWordRevealTimerRef.current = null;
+          }
+          userTargetTextRef.current = '';
+          userDisplayedWordCountRef.current = 0;
+        }
+        applyLiveTranscript(role, clean, transcriptType);
+        return;
+      }
+
+      // Smooth word-by-word reveal for live user transcript (mirrors Alex's word-by-word flow)
+      userTargetTextRef.current = clean;
+      const targetWords = clean.split(/\s+/);
+
+      if (targetWords.length <= userDisplayedWordCountRef.current + 1) {
+        userDisplayedWordCountRef.current = targetWords.length;
+        applyLiveTranscript('user', clean, 'partial');
+        return;
+      }
+
+      if (!userWordRevealTimerRef.current) {
+        userWordRevealTimerRef.current = setInterval(() => {
+          const words = userTargetTextRef.current.split(/\s+/).filter(Boolean);
+          if (userDisplayedWordCountRef.current >= words.length) {
+            if (userWordRevealTimerRef.current) {
+              clearInterval(userWordRevealTimerRef.current);
+              userWordRevealTimerRef.current = null;
+            }
+            return;
+          }
+          userDisplayedWordCountRef.current += 1;
+          const revealed = words.slice(0, userDisplayedWordCountRef.current).join(' ');
+          applyLiveTranscript('user', revealed, 'partial');
+        }, 55);
+      }
+    },
+    [applyLiveTranscript]
+  );
+
   const stopAudioPlayback = useCallback(() => {
     speechQueueRef.current = [];
     isSpeakingQueueRef.current = false;
@@ -297,6 +346,12 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
       clearInterval(liveTranscribeTimerRef.current);
       liveTranscribeTimerRef.current = null;
     }
+    if (userWordRevealTimerRef.current) {
+      clearInterval(userWordRevealTimerRef.current);
+      userWordRevealTimerRef.current = null;
+    }
+    userTargetTextRef.current = '';
+    userDisplayedWordCountRef.current = 0;
     if (silenceTimerRef.current) {
       clearTimeout(silenceTimerRef.current);
       silenceTimerRef.current = null;
@@ -683,6 +738,12 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
       clearInterval(liveTranscribeTimerRef.current);
       liveTranscribeTimerRef.current = null;
     }
+    if (userWordRevealTimerRef.current) {
+      clearInterval(userWordRevealTimerRef.current);
+      userWordRevealTimerRef.current = null;
+    }
+    userTargetTextRef.current = '';
+    userDisplayedWordCountRef.current = 0;
 
     audioChunksRef.current = [];
     lastLiveChunkCountRef.current = 0;
