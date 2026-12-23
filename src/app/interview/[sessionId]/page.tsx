@@ -3,12 +3,10 @@
 import { useEffect, useState, use, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
-import Script from 'next/script';
 import { useAuth } from '@/hooks/useAuth';
-import { useVapi } from '@/hooks/useVapi';
+import { useGeminiInterview, LiveTranscriptEntry } from '@/hooks/useGeminiInterview';
 import { INTERVIEW_TYPES, InterviewType } from '@/constants/interviewTypes';
 import { ThemeToggle } from '@/components/ThemeProvider';
-import { createFeedbackGraph } from '@/ai/langgraph/frontendGraph';
 
 interface SessionInfo {
   interviewType: InterviewType;
@@ -74,9 +72,33 @@ export default function VoiceInterviewPage({
   const [started, setStarted] = useState(false);
   const [showEndConfirm, setShowEndConfirm] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
-  const [showTranscript, setShowTranscript] = useState(false);
+  const [showTranscript, setShowTranscript] = useState(true);
+  const [typedInput, setTypedInput] = useState('');
+  const [savedTranscript, setSavedTranscript] = useState<LiveTranscriptEntry[]>([]);
 
-  const { isCallActive, transcript, startCall, endCall, error } = useVapi();
+  const {
+    isCallActive,
+    status,
+    transcript,
+    isMuted,
+    micLevel,
+    error,
+    startCall,
+    pauseCall,
+    resumeCall,
+    endCall,
+    toggleMute,
+    commitUserSpeech,
+    sendTextTurn,
+    requestHint,
+  } = useGeminiInterview({ sessionId, getToken });
+
+  const studentTipMap: Record<InterviewType, string> = {
+    behavioral: 'Tip: Use STAR — Situation, Task, Action, and measurable Result.',
+    technical: 'Tip: Explain your reasoning step-by-step and mention trade-offs.',
+    systemDesign: 'Tip: Clarify requirements first, then cover APIs, data model, and scaling.',
+    hr: 'Tip: Connect your strengths and goals directly to the role and team.',
+  };
 
   useEffect(() => {
     const fetchSession = async () => {
@@ -95,6 +117,22 @@ export default function VoiceInterviewPage({
           });
           if (data.session.status === 'completed') {
             router.push(`/report/${sessionId}`);
+          } else if (Array.isArray(data.session.transcript) && data.session.transcript.length > 0) {
+            const normalized: LiveTranscriptEntry[] = data.session.transcript
+              .map((entry: { role?: string; content?: string; transcript?: string; text?: string; timestamp?: number }) => {
+                const text = (entry.content || entry.transcript || entry.text || '').trim();
+                const role: 'assistant' | 'user' =
+                  entry.role === 'ai' || entry.role === 'assistant' ? 'assistant' : 'user';
+                return {
+                  role,
+                  transcript: text,
+                  text,
+                  transcriptType: 'final' as const,
+                  timestamp: entry.timestamp || Date.now(),
+                };
+              })
+              .filter((e: LiveTranscriptEntry) => e.text.length > 0);
+            setSavedTranscript(normalized);
           }
         }
       } catch (e) {
@@ -107,14 +145,14 @@ export default function VoiceInterviewPage({
     if (user) fetchSession();
   }, [user, sessionId, getToken, router]);
 
-  // Timer
+  // Timer (pauses when interview is paused)
   useEffect(() => {
     let interval: NodeJS.Timeout;
-    if (isCallActive) {
+    if (isCallActive && status !== 'paused') {
       interval = setInterval(() => setElapsedSeconds((s) => s + 1), 1000);
     }
     return () => clearInterval(interval);
-  }, [isCallActive]);
+  }, [isCallActive, status]);
 
   const handleStart = async () => {
     setStarted(true);
@@ -122,7 +160,8 @@ export default function VoiceInterviewPage({
       user?.jobRole || 'Software Engineer',
       sessionInfo?.interviewType || 'behavioral',
       user?.name || 'Candidate',
-      user?.experienceLevel || 'Mid-level'
+      user?.experienceLevel || 'Mid-level',
+      savedTranscript.length > 0 ? savedTranscript : undefined
     );
   };
 
@@ -139,18 +178,6 @@ export default function VoiceInterviewPage({
   }, [transcript, showTranscript]);
 
   useEffect(() => {
-    const handleUnhandledRejection = (event: PromiseRejectionEvent) => {
-      const reason = event.reason;
-      const msg = typeof reason === 'string' ? reason : reason?.message || '';
-      if (msg.includes('ejection') || msg.includes('Meeting ended')) {
-        event.preventDefault();
-      }
-    };
-    window.addEventListener('unhandledrejection', handleUnhandledRejection);
-    return () => window.removeEventListener('unhandledrejection', handleUnhandledRejection);
-  }, []);
-
-  useEffect(() => {
     if (isCallActive) {
       hasConnected.current = true;
     }
@@ -158,9 +185,12 @@ export default function VoiceInterviewPage({
 
   const handleEndConfirm = async () => {
     setShowEndConfirm(false);
-    forceEnded.current = true;
     endCall();
-    router.push('/dashboard');
+    // If there is a transcript, let the feedback effect generate the report; otherwise go to dashboard
+    if (transcript.length === 0) {
+      forceEnded.current = true;
+      router.push('/dashboard');
+    }
   };
 
   useEffect(() => {
@@ -176,22 +206,29 @@ export default function VoiceInterviewPage({
         let feedbackData = null;
 
         try {
-          const transcriptText = transcript.map(t => `${t.role === 'assistant' ? 'Interviewer' : 'Candidate'}: ${t.transcript || t.text}`).join('\n');
+          const transcriptText = transcript
+            .map((t) => `${t.role === 'assistant' ? 'Interviewer' : 'Candidate'}: ${t.transcript || t.text}`)
+            .join('\n');
 
-          // 🚀 Trigger LangGraph Pipeline 🚀
-          const graph = createFeedbackGraph();
-          
-          const initialState = {
-            transcriptText,
-            interviewType: sessionInfo?.interviewType || 'behavioral',
-            jobRole: user?.jobRole || 'Software Engineer',
-          };
+          const geminiRes = await fetch('/api/gemini/feedback', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            },
+            body: JSON.stringify({
+              transcriptText,
+              interviewType: sessionInfo?.interviewType || 'behavioral',
+              jobRole: user?.jobRole || 'Software Engineer',
+            }),
+          });
 
-          const finalState = await graph.invoke(initialState);
-          feedbackData = finalState.finalFeedbackJson;
-
+          if (geminiRes.ok) {
+            const geminiData = await geminiRes.json();
+            feedbackData = geminiData.feedback;
+          }
         } catch (e) {
-          console.error('Failed to generate feedback via LangGraph/Puter', e);
+          console.error('Failed to generate feedback via Gemini', e);
         }
 
         try {
@@ -232,7 +269,6 @@ export default function VoiceInterviewPage({
 
   return (
     <div className="interview-room">
-      <Script src="https://js.puter.com/v2/" strategy="lazyOnload" />
 
       {/* Header */}
       <header className="top-header">
@@ -324,8 +360,13 @@ export default function VoiceInterviewPage({
 
                 <button onClick={handleStart} className="btn btn-primary btn-lg" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                   <IconMic size={16} />
-                  Start Interview
+                  {savedTranscript.length > 0 ? 'Resume Interview' : 'Start Interview'}
                 </button>
+                {savedTranscript.length > 0 && (
+                  <p style={{ marginTop: '0.75rem', fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                    {savedTranscript.length} previous messages found — Alex will welcome you back and continue from where you left off.
+                  </p>
+                )}
               </div>
             </div>
           ) : (
@@ -335,13 +376,13 @@ export default function VoiceInterviewPage({
               {/* Alex avatar ring */}
               <div style={{ position: 'relative', display: 'inline-block' }}>
                 <div
-                  className={`avatar-ring ${isCallActive ? 'speaking' : ''}`}
+                  className={`avatar-ring ${status === 'ai-speaking' ? 'speaking' : ''}`}
                   style={{ width: 200, height: 200, padding: 0, overflow: 'hidden' }}
                 >
                   <img
                     src="/Alex.png"
                     alt="Alex — AI Interviewer"
-                    className={isCallActive ? 'alex-talking' : 'alex-idle'}
+                    className={status === 'ai-speaking' ? 'alex-talking' : 'alex-idle'}
                     style={{ width: '100%', height: '100%', objectFit: 'cover', objectPosition: 'top center', display: 'block' }}
                   />
                 </div>
@@ -363,18 +404,28 @@ export default function VoiceInterviewPage({
                   marginTop: '0.6rem',
                   display: 'inline-flex', alignItems: 'center', gap: '0.4rem',
                   padding: '0.3rem 0.85rem', borderRadius: 999,
-                  background: isCallActive ? 'rgba(74,124,89,0.1)' : 'rgba(193,127,62,0.1)',
-                  color: isCallActive ? 'var(--accent-green)' : 'var(--accent-amber)',
+                  background: status === 'paused' ? 'rgba(193,127,62,0.12)' : isCallActive ? 'rgba(74,124,89,0.1)' : 'rgba(193,127,62,0.1)',
+                  color: status === 'paused' ? 'var(--accent-amber)' : isCallActive ? 'var(--accent-green)' : 'var(--accent-amber)',
                   fontSize: '0.8rem', fontWeight: 600, transition: 'all 0.4s ease',
                 }}>
                   <span style={{ width: 6, height: 6, borderRadius: '50%', background: 'currentColor', display: 'inline-block' }} />
-                  {isCallActive ? 'Speaking / Listening' : 'Connecting...'}
+                  {status === 'ai-speaking'
+                    ? 'Alex is speaking...'
+                    : status === 'listening'
+                    ? (isMuted ? 'Microphone muted' : 'Listening to you...')
+                    : status === 'thinking'
+                    ? 'Alex is preparing response...'
+                    : status === 'paused'
+                    ? 'Paused — click Resume to continue'
+                    : status === 'ended'
+                    ? 'Interview ended'
+                    : 'Connecting...'}
                 </div>
               </div>
 
               {error && (
                 <div style={{ background: 'rgba(192,57,43,0.1)', color: 'var(--accent-red)', border: '1px solid rgba(192,57,43,0.2)', padding: '0.5rem 1rem', borderRadius: 8, fontSize: '0.85rem' }}>
-                  {error}
+                  {typeof error === 'string' ? error : JSON.stringify(error)}
                 </div>
               )}
 
@@ -385,14 +436,72 @@ export default function VoiceInterviewPage({
                   onClick={() => setShowTranscript(t => !t)}
                 >
                   <IconFileText size={15} />
-                  <span>Transcript</span>
+                  <span>{showTranscript ? 'Hide Transcript' : 'Transcript'}</span>
                 </button>
 
-                <div className="mic-btn mic-btn-recording" style={{
-                  background: isCallActive ? 'var(--accent-green)' : 'var(--accent-amber)',
-                }}>
+                <button
+                  type="button"
+                  onClick={toggleMute}
+                  title={isMuted ? 'Unmute microphone' : 'Mute microphone'}
+                  className="mic-btn mic-btn-recording"
+                  style={{
+                    border: 'none',
+                    cursor: 'pointer',
+                    background: isMuted ? 'var(--accent-red)' : isCallActive ? 'var(--accent-green)' : 'var(--accent-amber)',
+                    boxShadow: status === 'listening' && !isMuted
+                      ? `0 0 0 ${Math.min(16, 4 + Math.round(micLevel / 8))}px rgba(74, 124, 89, 0.25)`
+                      : undefined,
+                    transition: 'box-shadow 0.12s ease, background 0.2s ease',
+                  }}
+                >
                   <IconMic size={24} />
-                </div>
+                </button>
+
+                {status === 'paused' ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary interview-ctrl-btn"
+                    onClick={() => void resumeCall(user?.name)}
+                    title="Resume interview from where you stopped"
+                  >
+                    <IconCheck size={15} />
+                    <span>Resume Interview</span>
+                  </button>
+                ) : (
+                  <>
+                    {status === 'listening' && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-primary interview-ctrl-btn"
+                          onClick={commitUserSpeech}
+                          title="Send your current answer right away"
+                        >
+                          <IconCheck size={15} />
+                          <span>Done Speaking</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary interview-ctrl-btn"
+                          onClick={() => void requestHint()}
+                          title="Ask Alex for a helpful hint"
+                        >
+                          <span>Need a Hint</span>
+                        </button>
+                      </>
+                    )}
+                    {isCallActive && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary interview-ctrl-btn"
+                        onClick={pauseCall}
+                        title="Pause interview and resume later"
+                      >
+                        <span>Pause</span>
+                      </button>
+                    )}
+                  </>
+                )}
 
                 <button
                   className="btn interview-ctrl-btn"
@@ -402,6 +511,20 @@ export default function VoiceInterviewPage({
                   <IconX size={15} />
                   <span>End Call</span>
                 </button>
+              </div>
+
+              {/* Student Coaching Tip */}
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'center', gap: '0.75rem', marginTop: '0.25rem' }}>
+                <div style={{
+                  fontSize: '0.8rem',
+                  color: 'var(--text-secondary)',
+                  background: 'var(--bg-card)',
+                  border: '1px solid var(--border-card)',
+                  padding: '0.4rem 0.85rem',
+                  borderRadius: 999,
+                }}>
+                  {studentTipMap[sessionInfo?.interviewType || 'behavioral']}
+                </div>
               </div>
             </div>
           )}
@@ -415,10 +538,21 @@ export default function VoiceInterviewPage({
         >
           <div className="transcript-header">
             <span>Live Transcript</span>
-            <span style={{ fontSize: '0.78rem', color: 'var(--accent-green)', display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
-              <span className="status-dot" style={{ background: 'var(--accent-green)' }} />
-              Live
-            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+              <span style={{ fontSize: '0.78rem', color: 'var(--accent-green)', display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
+                <span className="status-dot" style={{ background: 'var(--accent-green)' }} />
+                Live
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowTranscript(false)}
+                className="btn-transcript-close"
+                style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', padding: '0.2rem' }}
+                aria-label="Close transcript"
+              >
+                <IconX size={16} />
+              </button>
+            </div>
           </div>
           <div className="transcript-list">
             {transcript.length === 0 ? (
@@ -440,14 +574,46 @@ export default function VoiceInterviewPage({
                     fontSize: '0.85rem',
                     color: 'var(--text-primary)',
                     lineHeight: 1.55,
+                    opacity: entry.transcriptType === 'partial' ? 0.85 : 1,
+                    fontStyle: entry.transcriptType === 'partial' ? 'italic' : 'normal',
                   }}>
                     {entry.transcript || entry.text}
+                    {entry.transcriptType === 'partial' && ' ...'}
                   </div>
                 </div>
               ))
             )}
             <div ref={transcriptEndRef} />
           </div>
+          {isCallActive && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!typedInput.trim()) return;
+                void sendTextTurn(typedInput);
+                setTypedInput('');
+              }}
+              style={{
+                display: 'flex',
+                gap: '0.5rem',
+                padding: '0.75rem',
+                borderTop: '1px solid var(--border-card)',
+                background: 'var(--bg-card)',
+              }}
+            >
+              <input
+                type="text"
+                className="form-input"
+                value={typedInput}
+                onChange={(e) => setTypedInput(e.target.value)}
+                placeholder="Type an answer (optional)..."
+                style={{ flex: 1, fontSize: '0.85rem', padding: '0.45rem 0.75rem' }}
+              />
+              <button type="submit" className="btn btn-primary" style={{ padding: '0.45rem 0.9rem', fontSize: '0.82rem' }}>
+                Send
+              </button>
+            </form>
+          )}
         </aside>
       </div>
     </div>

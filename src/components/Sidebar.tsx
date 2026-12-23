@@ -31,6 +31,15 @@ function IconBarChart() {
     </svg>
   );
 }
+function IconClipboardCheck() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2" />
+      <rect x="9" y="3" width="6" height="4" rx="1" />
+      <path d="m9 14 2 2 4-4" />
+    </svg>
+  );
+}
 function IconSettings() {
   return (
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -60,6 +69,7 @@ function IconLogOut() {
 const navItems = [
   { href: '/dashboard', label: 'Dashboard',  Icon: IconGrid },
   { href: '/history',   label: 'Interviews', Icon: IconList },
+  { href: '/mock-test', label: 'Mock Test',  Icon: IconClipboardCheck },
   { href: '/reports',   label: 'Reports',    Icon: IconBarChart },
   { href: '/settings',  label: 'Settings',   Icon: IconSettings },
   { href: '/profile',   label: 'Profile',    Icon: IconUser },
@@ -89,7 +99,7 @@ export function Sidebar() {
         ))}
       </nav>
 
-      <div style={{ marginTop: 'auto', paddingTop: '1.5rem' }}>
+      <div className="sidebar-logout-wrapper" style={{ marginTop: 'auto', paddingTop: '1.5rem' }}>
         <button
           onClick={logout}
           className="sidebar-link"

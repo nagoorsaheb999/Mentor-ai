@@ -1,0 +1,1057 @@
+'use client';
+
+import { useState, useRef, useCallback, useEffect } from 'react';
+import { buildInterviewPrompt } from '@/ai/prompts/master';
+
+export type GeminiInterviewStatus =
+  | 'idle'
+  | 'connecting'
+  | 'ai-speaking'
+  | 'listening'
+  | 'thinking'
+  | 'paused'
+  | 'ended';
+
+export interface LiveTranscriptEntry {
+  role: 'assistant' | 'user';
+  transcript: string;
+  text: string;
+  transcriptType: 'partial' | 'final';
+  timestamp: number;
+}
+
+interface ChatMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+interface UseGeminiInterviewOptions {
+  sessionId: string;
+  getToken: () => string | null;
+}
+
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  0: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: ArrayLike<SpeechRecognitionResultLike>;
+}
+
+interface SpeechRecognitionLike {
+  continuous: boolean;
+  interimResults: boolean;
+  maxAlternatives: number;
+  lang: string;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: { error: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return win.SpeechRecognition || win.webkitSpeechRecognition || null;
+}
+
+function isUserGoodbye(text: string): boolean {
+  const clean = text.trim().toLowerCase();
+  return /\b(bye|goodbye|good bye|see you|take care|end (?:the |this )?(?:interview|call|session)|that'?s all|wrap up|we(?:'re| are) done|i(?:'m| am) done)\b/i.test(
+    clean
+  );
+}
+
+function selectLockedMaleVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | null {
+  if (!voices.length) return null;
+  const englishVoices = voices.filter((v) => v.lang.toLowerCase().startsWith('en'));
+  const pool = englishVoices.length ? englishVoices : voices;
+
+  const malePreferred = [
+    'Microsoft David',
+    'Microsoft Mark',
+    'Microsoft Guy',
+    'Microsoft Andrew',
+    'Microsoft Brian',
+    'Microsoft Ryan',
+    'Microsoft Christopher',
+    'Microsoft George',
+    'Google UK English Male',
+    'Daniel',
+    'Alex',
+    'Aaron',
+    'Arthur',
+    'Fred',
+    'Male',
+  ];
+
+  for (const name of malePreferred) {
+    const match = pool.find((v) => v.name.toLowerCase().includes(name.toLowerCase()));
+    if (match) return match;
+  }
+
+  const femaleNames = [
+    'zira', 'hazel', 'susan', 'jenny', 'aria', 'sara', 'michelle',
+    'sonia', 'libby', 'samantha', 'victoria', 'karen', 'moira',
+    'tessa', 'fiona', 'female', 'google us english', 'google uk english female',
+  ];
+  const nonFemale = pool.find(
+    (v) => !femaleNames.some((f) => v.name.toLowerCase().includes(f))
+  );
+  return nonFemale || pool[0];
+}
+
+export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOptions) {
+  const [isCallActive, setIsCallActive] = useState(false);
+  const [status, setStatus] = useState<GeminiInterviewStatus>('idle');
+  const [transcript, setTranscript] = useState<LiveTranscriptEntry[]>([]);
+  const [isMuted, setIsMuted] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+
+  const isCallActiveRef = useRef(false);
+  const isPausedRef = useRef(false);
+  const isMutedRef = useRef(false);
+  const statusRef = useRef<GeminiInterviewStatus>('idle');
+  const systemPromptRef = useRef('');
+  const messagesRef = useRef<ChatMessage[]>([]);
+  const lockedVoiceRef = useRef<SpeechSynthesisVoice | null>(null);
+
+  const streamRef = useRef<MediaStream | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const rafRef = useRef<number | null>(null);
+
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+
+  const silenceTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const listenDelayTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const committedUserTextRef = useRef('');
+  const sessionFinalRef = useRef('');
+  const sessionInterimRef = useRef('');
+  const isProcessingTurnRef = useRef(false);
+  const hasSpokenInTurnRef = useRef(false);
+  const pendingEndAfterReplyRef = useRef(false);
+  const speechRecUnsupportedRef = useRef(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  // Sentence speech queue & live word-by-word reveal state
+  const speechQueueRef = useRef<string[]>([]);
+  const isSpeakingQueueRef = useRef(false);
+  const speechDoneResolversRef = useRef<Array<() => void>>([]);
+  const spokenPrefixRef = useRef('');
+
+  // Lock in a single consistent male voice as soon as voices are available
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    const resolveVoice = () => {
+      const voices = window.speechSynthesis.getVoices();
+      if (voices.length > 0 && !lockedVoiceRef.current) {
+        lockedVoiceRef.current = selectLockedMaleVoice(voices);
+      }
+    };
+    resolveVoice();
+    window.speechSynthesis.addEventListener('voiceschanged', resolveVoice);
+    return () => {
+      window.speechSynthesis.removeEventListener('voiceschanged', resolveVoice);
+    };
+  }, []);
+
+  const updateStatus = useCallback((next: GeminiInterviewStatus) => {
+    statusRef.current = next;
+    setStatus(next);
+  }, []);
+
+  const persistTranscriptEntry = useCallback(
+    async (role: 'ai' | 'candidate', content: string) => {
+      const token = getToken();
+      if (!token || !sessionId || !content.trim()) return;
+      try {
+        await fetch('/api/interview/transcript', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            sessionId,
+            entry: {
+              role,
+              content: content.trim(),
+              timestamp: Date.now(),
+            },
+          }),
+        });
+      } catch {
+        // Non-blocking background persistence
+      }
+    },
+    [getToken, sessionId]
+  );
+
+  const upsertLiveTranscript = useCallback(
+    (role: 'assistant' | 'user', text: string, transcriptType: 'partial' | 'final') => {
+      const clean = text.trim();
+      if (!clean) return;
+
+      setTranscript((prev) => {
+        const next = [...prev];
+        const lastIdx = next.length - 1;
+        const last = lastIdx >= 0 ? next[lastIdx] : null;
+
+        if (last && last.role === role && last.transcriptType === 'partial') {
+          next[lastIdx] = {
+            ...last,
+            transcript: clean,
+            text: clean,
+            transcriptType,
+            timestamp: Date.now(),
+          };
+          return next;
+        }
+
+        if (
+          last &&
+          last.role === role &&
+          last.transcriptType === 'final' &&
+          transcriptType === 'final' &&
+          last.transcript === clean
+        ) {
+          return prev;
+        }
+
+        next.push({
+          role,
+          transcript: clean,
+          text: clean,
+          transcriptType,
+          timestamp: Date.now(),
+        });
+        return next;
+      });
+    },
+    []
+  );
+
+  const stopAudioPlayback = useCallback(() => {
+    speechQueueRef.current = [];
+    isSpeakingQueueRef.current = false;
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    const resolvers = speechDoneResolversRef.current.splice(0);
+    resolvers.forEach((r) => r());
+  }, []);
+
+  const stopListening = useCallback(() => {
+    if (listenDelayTimerRef.current) {
+      clearTimeout(listenDelayTimerRef.current);
+      listenDelayTimerRef.current = null;
+    }
+    if (silenceTimerRef.current) {
+      clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
+    if (recognitionRef.current) {
+      recognitionRef.current.onresult = null;
+      recognitionRef.current.onend = null;
+      recognitionRef.current.onerror = null;
+      try {
+        recognitionRef.current.abort();
+      } catch {
+        // Ignore
+      }
+      recognitionRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // Ignore
+      }
+    }
+    mediaRecorderRef.current = null;
+  }, []);
+
+  const cleanupAll = useCallback(() => {
+    isCallActiveRef.current = false;
+    isPausedRef.current = false;
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    stopListening();
+    stopAudioPlayback();
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+    setMicLevel(0);
+  }, [stopAudioPlayback, stopListening]);
+
+  // Speaks one sentence with locked male voice & reveals words live as Alex speaks
+  const speakSentenceLive = useCallback(
+    (sentence: string): Promise<void> => {
+      return new Promise((resolve) => {
+        const cleanSentence = sentence.trim();
+        if (typeof window === 'undefined' || !('speechSynthesis' in window) || !cleanSentence) {
+          resolve();
+          return;
+        }
+
+        if (!lockedVoiceRef.current) {
+          const voices = window.speechSynthesis.getVoices();
+          if (voices.length > 0) {
+            lockedVoiceRef.current = selectLockedMaleVoice(voices);
+          }
+        }
+
+        const utterance = new SpeechSynthesisUtterance(cleanSentence);
+        if (lockedVoiceRef.current) {
+          utterance.voice = lockedVoiceRef.current;
+          utterance.lang = lockedVoiceRef.current.lang || 'en-US';
+        } else {
+          utterance.lang = 'en-US';
+        }
+        // Fixed consistent modulation across the entire interview
+        utterance.rate = 0.98;
+        utterance.pitch = 0.9;
+        utterance.volume = 1.0;
+
+        let settled = false;
+        let boundaryFired = false;
+        let fallbackWordTimer: NodeJS.Timeout | null = null;
+        const words = cleanSentence.split(/\s+/);
+        let wordIdx = 0;
+
+        const clearFallbackTimer = () => {
+          if (fallbackWordTimer) {
+            clearInterval(fallbackWordTimer);
+            fallbackWordTimer = null;
+          }
+        };
+
+        const finishSentence = () => {
+          if (settled) return;
+          settled = true;
+          clearFallbackTimer();
+          const updatedPrefix = `${spokenPrefixRef.current} ${cleanSentence}`.trim();
+          spokenPrefixRef.current = updatedPrefix;
+          upsertLiveTranscript('assistant', updatedPrefix, 'partial');
+          resolve();
+        };
+
+        utterance.onstart = () => {
+          if (!isCallActiveRef.current || isPausedRef.current) return;
+          updateStatus('ai-speaking');
+
+          // Fallback progressive word reveal in case browser voice doesn't emit onboundary
+          fallbackWordTimer = setInterval(() => {
+            if (boundaryFired || settled || !isCallActiveRef.current) {
+              clearFallbackTimer();
+              return;
+            }
+            if (wordIdx < words.length) {
+              wordIdx += 1;
+              const partial = `${spokenPrefixRef.current} ${words.slice(0, wordIdx).join(' ')}`.trim();
+              upsertLiveTranscript('assistant', partial, 'partial');
+            }
+          }, 260);
+        };
+
+        utterance.onboundary = (ev: SpeechSynthesisEvent) => {
+          if (ev.name === 'word' && !settled && isCallActiveRef.current) {
+            boundaryFired = true;
+            clearFallbackTimer();
+            const endIdx = ev.charIndex + (ev.charLength || 0);
+            const revealed = cleanSentence.slice(0, Math.max(endIdx, ev.charIndex + 1)).trim();
+            if (revealed) {
+              const liveText = `${spokenPrefixRef.current} ${revealed}`.trim();
+              upsertLiveTranscript('assistant', liveText, 'partial');
+            }
+          }
+        };
+
+        utterance.onend = finishSentence;
+        utterance.onerror = finishSentence;
+
+        // Safety timeout in case speechSynthesis stalls
+        setTimeout(finishSentence, Math.max(5000, cleanSentence.length * 130));
+
+        try {
+          window.speechSynthesis.speak(utterance);
+        } catch {
+          finishSentence();
+        }
+      });
+    },
+    [updateStatus, upsertLiveTranscript]
+  );
+
+  const drainSpeechQueue = useCallback(async () => {
+    if (isSpeakingQueueRef.current) return;
+    isSpeakingQueueRef.current = true;
+
+    while (
+      speechQueueRef.current.length > 0 &&
+      isCallActiveRef.current &&
+      !isPausedRef.current
+    ) {
+      const sentence = speechQueueRef.current.shift()!;
+      if (!sentence.trim()) continue;
+      await speakSentenceLive(sentence);
+    }
+
+    isSpeakingQueueRef.current = false;
+    const resolvers = speechDoneResolversRef.current.splice(0);
+    resolvers.forEach((r) => r());
+  }, [speakSentenceLive]);
+
+  const enqueueSpeech = useCallback(
+    (sentence: string) => {
+      const clean = sentence.trim();
+      if (!clean || !isCallActiveRef.current || isPausedRef.current) return;
+      speechQueueRef.current.push(clean);
+      void drainSpeechQueue();
+    },
+    [drainSpeechQueue]
+  );
+
+  const waitForSpeechQueueIdle = useCallback((): Promise<void> => {
+    if (!isSpeakingQueueRef.current && speechQueueRef.current.length === 0) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      speechDoneResolversRef.current.push(resolve);
+    });
+  }, []);
+
+  const startListeningRef = useRef<() => void>(() => {});
+
+  const requestAIReply = useCallback(
+    async (userMessage?: string) => {
+      if (!isCallActiveRef.current || isProcessingTurnRef.current || isPausedRef.current) {
+        return;
+      }
+      isProcessingTurnRef.current = true;
+      stopListening();
+      updateStatus('thinking');
+      spokenPrefixRef.current = '';
+
+      const token = getToken();
+      if (!token) {
+        setError('Authentication token missing. Please log in again.');
+        isProcessingTurnRef.current = false;
+        return;
+      }
+
+      if (userMessage && userMessage.trim()) {
+        const cleanUser = userMessage.trim();
+        if (isUserGoodbye(cleanUser)) {
+          pendingEndAfterReplyRef.current = true;
+        }
+        messagesRef.current.push({ role: 'user', content: cleanUser });
+        upsertLiveTranscript('user', cleanUser, 'final');
+        void persistTranscriptEntry('candidate', cleanUser);
+      }
+
+      abortControllerRef.current = new AbortController();
+      let fullReply = '';
+      let sentenceBuffer = '';
+
+      try {
+        const res = await fetch('/api/gemini/chat', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            systemPrompt: systemPromptRef.current,
+            messages: messagesRef.current,
+          }),
+          signal: abortControllerRef.current.signal,
+        });
+
+        if (!res.ok || !res.body) {
+          throw new Error(`Gemini chat failed (${res.status})`);
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let sseBuffer = '';
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          sseBuffer += decoder.decode(value, { stream: true });
+          const lines = sseBuffer.split('\n');
+          sseBuffer = lines.pop() || '';
+
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed.startsWith('data:')) continue;
+            const payload = trimmed.slice(5).trim();
+            if (!payload || payload === '[DONE]') continue;
+            try {
+              const parsed = JSON.parse(payload);
+              if (parsed.delta) {
+                fullReply += parsed.delta;
+                sentenceBuffer += parsed.delta;
+
+                // Queue each complete sentence immediately for speech + synced live transcript
+                const match = sentenceBuffer.match(/^([\s\S]*?[.!?])(\s+|$)([\s\S]*)$/);
+                if (match && match[1].trim().length >= 6) {
+                  enqueueSpeech(match[1]);
+                  sentenceBuffer = match[3] || '';
+                }
+              }
+            } catch {
+              // Ignore partial SSE line
+            }
+          }
+        }
+
+        const finalReply = fullReply.trim();
+        if (finalReply && isCallActiveRef.current && !isPausedRef.current) {
+          if (sentenceBuffer.trim()) {
+            enqueueSpeech(sentenceBuffer.trim());
+          }
+
+          await waitForSpeechQueueIdle();
+
+          if (!isCallActiveRef.current || isPausedRef.current) return;
+
+          // Finalize Alex's transcript entry after he finishes speaking
+          upsertLiveTranscript('assistant', finalReply, 'final');
+          messagesRef.current.push({ role: 'assistant', content: finalReply });
+          void persistTranscriptEntry('ai', finalReply);
+
+          const lower = finalReply.toLowerCase();
+          const isClosing =
+            pendingEndAfterReplyRef.current ||
+            lower.includes("we've covered everything") ||
+            lower.includes('covered everything i wanted to discuss') ||
+            lower.includes('wish you all the best');
+
+          if (isClosing && isCallActiveRef.current) {
+            pendingEndAfterReplyRef.current = false;
+            isProcessingTurnRef.current = false;
+            cleanupAll();
+            updateStatus('ended');
+            setIsCallActive(false);
+            return;
+          }
+        }
+      } catch (err) {
+        if ((err as Error)?.name !== 'AbortError') {
+          console.error('Gemini turn error:', err);
+          setError('Connection hiccup with Gemini. Please try speaking again.');
+        }
+      } finally {
+        isProcessingTurnRef.current = false;
+        if (isCallActiveRef.current && !isPausedRef.current) {
+          // Small 250ms echo-guard delay before opening mic after Alex finishes speaking
+          listenDelayTimerRef.current = setTimeout(() => {
+            if (isCallActiveRef.current && !isPausedRef.current) {
+              startListeningRef.current();
+            }
+          }, 250);
+        }
+      }
+    },
+    [
+      cleanupAll,
+      enqueueSpeech,
+      getToken,
+      persistTranscriptEntry,
+      stopListening,
+      updateStatus,
+      upsertLiveTranscript,
+      waitForSpeechQueueIdle,
+    ]
+  );
+
+  const commitUserSpeech = useCallback(() => {
+    if (silenceTimerRef.current) {
+      clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
+
+    // If using MediaRecorder fallback, stop the recorder to trigger transcription & reply
+    if (!recognitionRef.current && mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+      mediaRecorderRef.current.stop();
+      return;
+    }
+
+    const combined = [
+      committedUserTextRef.current,
+      sessionFinalRef.current,
+      sessionInterimRef.current,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    committedUserTextRef.current = '';
+    sessionFinalRef.current = '';
+    sessionInterimRef.current = '';
+    hasSpokenInTurnRef.current = false;
+
+    if (combined) {
+      void requestAIReply(combined);
+    }
+  }, [requestAIReply]);
+
+  const startFallbackRecorder = useCallback(() => {
+    const stream = streamRef.current;
+    if (!stream || !isCallActiveRef.current || isPausedRef.current) return;
+
+    audioChunksRef.current = [];
+    hasSpokenInTurnRef.current = false;
+
+    const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+      ? 'audio/webm;codecs=opus'
+      : 'audio/webm';
+
+    const recorder = new MediaRecorder(stream, { mimeType });
+    mediaRecorderRef.current = recorder;
+
+    recorder.ondataavailable = (e) => {
+      if (e.data.size > 0) audioChunksRef.current.push(e.data);
+    };
+
+    recorder.onstop = async () => {
+      if (!isCallActiveRef.current || isProcessingTurnRef.current || isPausedRef.current) {
+        return;
+      }
+      const blob = new Blob(audioChunksRef.current, { type: mimeType });
+      if (blob.size < 1500) {
+        if (isCallActiveRef.current && !isPausedRef.current) startListeningRef.current();
+        return;
+      }
+
+      const token = getToken();
+      if (!token) return;
+      try {
+        updateStatus('thinking');
+        const formData = new FormData();
+        formData.append('audio', blob, 'speech.webm');
+        const res = await fetch('/api/gemini/transcribe', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+          body: formData,
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.text && data.text.trim()) {
+            void requestAIReply(data.text.trim());
+            return;
+          }
+        }
+      } catch (err) {
+        console.error('Fallback transcription failed:', err);
+      }
+
+      if (isCallActiveRef.current && !isPausedRef.current) {
+        startListeningRef.current();
+      }
+    };
+
+    recorder.start(250);
+  }, [getToken, requestAIReply, updateStatus]);
+
+  const startListening = useCallback(() => {
+    if (!isCallActiveRef.current || isProcessingTurnRef.current || isPausedRef.current) {
+      return;
+    }
+    stopListening();
+    updateStatus('listening');
+
+    committedUserTextRef.current = '';
+    sessionFinalRef.current = '';
+    sessionInterimRef.current = '';
+    hasSpokenInTurnRef.current = false;
+
+    const SpeechRec = speechRecUnsupportedRef.current ? null : getSpeechRecognitionCtor();
+    if (!SpeechRec) {
+      startFallbackRecorder();
+      return;
+    }
+
+    const recognition = new SpeechRec();
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.maxAlternatives = 1;
+    recognition.lang = 'en-US';
+    recognitionRef.current = recognition;
+
+    recognition.onresult = (event: SpeechRecognitionEventLike) => {
+      if (isMutedRef.current || statusRef.current !== 'listening') return;
+
+      // Rebuild current session final + interim cleanly from event.results to avoid duplicates/drops
+      let finals = '';
+      let interims = '';
+      for (let i = 0; i < event.results.length; i++) {
+        const result = event.results[i];
+        const piece = (result[0]?.transcript || '').trim();
+        if (!piece) continue;
+        if (result.isFinal) {
+          finals = `${finals} ${piece}`.trim();
+        } else {
+          interims = `${interims} ${piece}`.trim();
+        }
+      }
+      sessionFinalRef.current = finals;
+      sessionInterimRef.current = interims;
+
+      const liveText = [committedUserTextRef.current, finals, interims]
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+
+      if (liveText) {
+        hasSpokenInTurnRef.current = true;
+        upsertLiveTranscript('user', liveText, 'partial');
+
+        if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+        silenceTimerRef.current = setTimeout(() => {
+          commitUserSpeech();
+        }, 5000);
+      }
+    };
+
+    recognition.onerror = (ev) => {
+      if (ev.error === 'no-speech' || ev.error === 'aborted') return;
+      console.warn('SpeechRecognition warning:', ev.error);
+      if (ev.error === 'not-allowed') {
+        setError('Microphone permission denied. Please allow microphone access.');
+        return;
+      }
+      // Fall back to MediaRecorder + Gemini transcription if browser SpeechRecognition fails
+      if (
+        ev.error === 'network' ||
+        ev.error === 'service-not-allowed' ||
+        ev.error === 'audio-capture' ||
+        ev.error === 'language-not-supported'
+      ) {
+        speechRecUnsupportedRef.current = true;
+        recognition.onresult = null;
+        recognition.onend = null;
+        recognition.onerror = null;
+        recognitionRef.current = null;
+        try {
+          recognition.abort();
+        } catch {
+          // Ignore
+        }
+        startFallbackRecorder();
+      }
+    };
+
+    recognition.onend = () => {
+      // Preserve everything recognized in this session before restarting
+      const carried = [sessionFinalRef.current, sessionInterimRef.current]
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+      if (carried) {
+        committedUserTextRef.current = `${committedUserTextRef.current} ${carried}`.trim();
+      }
+      sessionFinalRef.current = '';
+      sessionInterimRef.current = '';
+
+      if (
+        !speechRecUnsupportedRef.current &&
+        isCallActiveRef.current &&
+        statusRef.current === 'listening' &&
+        !isProcessingTurnRef.current
+      ) {
+        setTimeout(() => {
+          if (
+            !speechRecUnsupportedRef.current &&
+            isCallActiveRef.current &&
+            statusRef.current === 'listening' &&
+            !isProcessingTurnRef.current &&
+            recognitionRef.current === recognition
+          ) {
+            try {
+              recognition.start();
+            } catch {
+              speechRecUnsupportedRef.current = true;
+              recognitionRef.current = null;
+              startFallbackRecorder();
+            }
+          }
+        }, 120);
+      }
+    };
+
+    try {
+      recognition.start();
+    } catch {
+      startFallbackRecorder();
+    }
+  }, [
+    commitUserSpeech,
+    startFallbackRecorder,
+    stopListening,
+    updateStatus,
+    upsertLiveTranscript,
+  ]);
+
+  useEffect(() => {
+    startListeningRef.current = startListening;
+  }, [startListening]);
+
+  const startMicMonitor = useCallback((stream: MediaStream) => {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const ctx = new AudioCtx();
+    audioCtxRef.current = ctx;
+
+    const source = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 512;
+    source.connect(analyser);
+    analyserRef.current = analyser;
+
+    const dataArray = new Uint8Array(analyser.frequencyBinCount);
+
+    const tick = () => {
+      if (!isCallActiveRef.current || !analyserRef.current) return;
+      analyserRef.current.getByteFrequencyData(dataArray);
+      let sum = 0;
+      for (let i = 0; i < dataArray.length; i++) sum += dataArray[i];
+      const avg = sum / dataArray.length;
+      const level = isMutedRef.current ? 0 : Math.min(100, Math.round((avg / 128) * 100));
+      setMicLevel(level);
+
+      if (!recognitionRef.current && statusRef.current === 'listening' && !isMutedRef.current) {
+        if (level > 12) {
+          hasSpokenInTurnRef.current = true;
+          if (silenceTimerRef.current) {
+            clearTimeout(silenceTimerRef.current);
+            silenceTimerRef.current = null;
+          }
+        } else if (hasSpokenInTurnRef.current && !silenceTimerRef.current) {
+          silenceTimerRef.current = setTimeout(() => {
+            if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+              mediaRecorderRef.current.stop();
+            }
+          }, 5000);
+        }
+      }
+
+      rafRef.current = requestAnimationFrame(tick);
+    };
+
+    rafRef.current = requestAnimationFrame(tick);
+  }, []);
+
+  const buildFullSystemPrompt = useCallback(
+    (jobRole: string, interviewType: string, candidateName: string, experienceLevel: string) =>
+      buildInterviewPrompt({
+        candidateName,
+        jobRole,
+        experienceLevel,
+        interviewType: interviewType as 'behavioral' | 'technical' | 'systemDesign' | 'hr',
+      }) +
+      `\n\nSTUDENT COACHING MODE:\n• Be encouraging, supportive, and helpful for a student practicing for interviews.\n• If the student asks for a hint or seems stuck, give a brief 1-2 sentence guiding hint without giving away the full answer.\n• If the student says goodbye, "bye", or asks to wrap up/end the interview, respond neatly in 1-2 warm sentences thanking them for their time and wishing them the best—do NOT ask another question.`,
+    []
+  );
+
+  const unlockSpeechSynthesis = useCallback(() => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+      const voices = window.speechSynthesis.getVoices();
+      if (voices.length > 0 && !lockedVoiceRef.current) {
+        lockedVoiceRef.current = selectLockedMaleVoice(voices);
+      }
+      const warmup = new SpeechSynthesisUtterance('');
+      warmup.volume = 0;
+      window.speechSynthesis.speak(warmup);
+    }
+  }, []);
+
+  const startCall = useCallback(
+    async (
+      jobRole: string,
+      interviewType: string,
+      candidateName: string,
+      experienceLevel: string,
+      priorEntries?: LiveTranscriptEntry[]
+    ) => {
+      try {
+        setError(null);
+        isPausedRef.current = false;
+        pendingEndAfterReplyRef.current = false;
+        updateStatus('connecting');
+        unlockSpeechSynthesis();
+
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+
+        streamRef.current = stream;
+        isCallActiveRef.current = true;
+        setIsCallActive(true);
+
+        systemPromptRef.current = buildFullSystemPrompt(
+          jobRole,
+          interviewType,
+          candidateName,
+          experienceLevel
+        );
+        startMicMonitor(stream);
+
+        if (priorEntries && priorEntries.length > 0) {
+          setTranscript(priorEntries);
+          messagesRef.current = priorEntries.map((e) => ({
+            role: e.role === 'assistant' ? 'assistant' : 'user',
+            content: e.transcript || e.text,
+          }));
+          await requestAIReply(
+            `I am back to resume the interview from where we left off. Please welcome me back warmly as ${candidateName} and continue with the next relevant question or follow-up.`
+          );
+        } else {
+          setTranscript([]);
+          messagesRef.current = [];
+          await requestAIReply();
+        }
+      } catch (err) {
+        console.error('Failed to start Gemini interview:', err);
+        cleanupAll();
+        updateStatus('idle');
+        setIsCallActive(false);
+        setError(
+          err instanceof Error && err.name === 'NotAllowedError'
+            ? 'Microphone access is required for the live voice interview.'
+            : 'Failed to start voice interview. Please check your microphone and try again.'
+        );
+      }
+    },
+    [
+      buildFullSystemPrompt,
+      cleanupAll,
+      requestAIReply,
+      startMicMonitor,
+      unlockSpeechSynthesis,
+      updateStatus,
+    ]
+  );
+
+  const pauseCall = useCallback(() => {
+    if (!isCallActiveRef.current) return;
+    isPausedRef.current = true;
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    stopListening();
+    stopAudioPlayback();
+    isProcessingTurnRef.current = false;
+    updateStatus('paused');
+  }, [stopAudioPlayback, stopListening, updateStatus]);
+
+  const resumeCall = useCallback(
+    async (candidateName?: string) => {
+      if (!isCallActiveRef.current || !isPausedRef.current) return;
+      isPausedRef.current = false;
+      unlockSpeechSynthesis();
+      updateStatus('thinking');
+      await requestAIReply(
+        `I have resumed the interview. Please greet me with "Welcome back${candidateName ? ` ${candidateName}` : ''}!" and smoothly continue from where we paused.`
+      );
+    },
+    [requestAIReply, unlockSpeechSynthesis, updateStatus]
+  );
+
+  const endCall = useCallback(() => {
+    cleanupAll();
+    updateStatus('ended');
+    setIsCallActive(false);
+  }, [cleanupAll, updateStatus]);
+
+  const toggleMute = useCallback(() => {
+    const nextMuted = !isMutedRef.current;
+    isMutedRef.current = nextMuted;
+    setIsMuted(nextMuted);
+    if (streamRef.current) {
+      streamRef.current.getAudioTracks().forEach((t) => {
+        t.enabled = !nextMuted;
+      });
+    }
+  }, []);
+
+  const sendTextTurn = useCallback(
+    async (text: string) => {
+      if (!text.trim() || !isCallActiveRef.current || statusRef.current === 'paused') return;
+      stopAudioPlayback();
+      await requestAIReply(text.trim());
+    },
+    [requestAIReply, stopAudioPlayback]
+  );
+
+  const requestHint = useCallback(async () => {
+    if (!isCallActiveRef.current || isProcessingTurnRef.current || statusRef.current === 'paused') {
+      return;
+    }
+    stopAudioPlayback();
+    await requestAIReply(
+      'I am a bit stuck on this question. Could you give me a small hint to point me in the right direction?'
+    );
+  }, [requestAIReply, stopAudioPlayback]);
+
+  useEffect(() => {
+    return () => {
+      cleanupAll();
+    };
+  }, [cleanupAll]);
+
+  return {
+    isCallActive,
+    status,
+    transcript,
+    isMuted,
+    micLevel,
+    error,
+    startCall,
+    pauseCall,
+    resumeCall,
+    endCall,
+    toggleMute,
+    commitUserSpeech,
+    sendTextTurn,
+    requestHint,
+  };
+}

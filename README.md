@@ -1,24 +1,28 @@
-# Mentor AI - Mock Interview Platform
+# Mentor AI - AI Mock Interview & Technical Mock Test Platform
 
-A full-stack AI-powered mock interview platform where candidates have a real, dynamic voice conversation with an AI interviewer. Built with Next.js, PostgreSQL, and Vapi.
+A full-stack AI-powered interview preparation platform where candidates practice real-time voice interviews with Alex (powered by Google Gemini) and take 20-question technical MCQ mock tests—all with live transcripts, pause/resume support, and instant AI feedback reports.
 
 ## Features
-- **Custom JWT Authentication**: Simple email/password sign up with profile details (Job Role, Experience Level).
-- **Dynamic Voice Interviews**: Powered by Vapi.ai, the AI listens, responds, asks follow-ups, and adapts in real-time. No static question banks.
-- **Multiple Interview Types**: Practice Behavioral, Technical, System Design, or HR/Culture Fit interviews.
-- **Instant Feedback Reports**: Generates a comprehensive feedback report immediately after the session with scores, strengths, weaknesses, and a question-by-question breakdown.
-- **Dashboard & History**: Track past performance and review detailed reports.
-- **Responsive UI**: "Claude-style" cream aesthetic that is fully mobile responsive.
+- **Custom JWT Authentication**: Email/password sign up and login with candidate profile details (Job Role, Experience Level).
+- **Real-Time Gemini Voice Interviews (No Vapi)**: Powered by `gemini-2.5-flash` streaming SSE responses and a consistent male voice for Alex, with `250ms` echo-guard and `5s` listening patience.
+- **Live Word-by-Word Transcripts**: Real-time interim and final transcription for the candidate alongside word-by-word synced captions as Alex speaks, persisted to MongoDB.
+- **Student Coaching & Pause/Resume**:
+  - **Need a Hint** button when you get stuck, plus role/track-specific tips.
+  - **Pause & Resume** anytime (or resume an incomplete session from where you left off, with Alex welcoming you back).
+  - **Graceful Goodbye**: Say *"bye"* or *"wrap up"* to let Alex close naturally and generate your report.
+- **20-Question Technical Mock Tests**: Dedicated **Mock Test** section in the sidebar generating 20 MCQs per topic (DSA, JavaScript/React, Python/Backend, SQL & Databases, System Design, OS/Networking, or custom topics) across Beginner, Intermediate, and Advanced levels with detailed answer explanations.
+- **Instant Feedback Reports**: Multi-skill scoring (Communication, Technical, Problem Solving, Confidence), strengths, weaknesses, recommendations, and question-by-question breakdown.
+- **Dashboard & History**: Unified dashboard tracking completed voice interviews, 20-MCQ mock test attempts, skill readiness bars, and best scores.
+- **Responsive UI**: Cream light & dark themes with full mobile support.
 
 ## Tech Stack
-- **Frontend & Backend**: Next.js (App Router, API Routes)
-- **Database**: PostgreSQL (via Prisma ORM)
-- **Voice AI**: Vapi.ai (Managed Voice Layer)
-- **AI Graph Routing**: `@langchain/langgraph` (Bonus Feature)
-- **Evaluation Engine**: Puter.js (GPT-4o-mini, powering LangGraph nodes)
-- **Styling**: Pure CSS (Custom Design System, Mobile Responsive)
+- **Frontend & Backend**: Next.js 16 (App Router, API Routes)
+- **Database**: MongoDB (via Prisma ORM)
+- **AI Engine**: Google Gemini API (`gemini-2.5-flash` for streaming chat, transcription fallback, feedback generation, and 20-MCQ generation)
+- **Browser Voice & Audio**: Web Speech API (`SpeechRecognition` & `SpeechSynthesis` with locked male voice) + `MediaRecorder` / `AudioContext` fallback
+- **Styling**: Custom CSS Design System (Light/Dark Themes)
 
-## Local Setup (Under 5 Commands)
+## Local Setup
 
 ### 1. Install dependencies
 ```bash
@@ -26,20 +30,24 @@ npm install
 ```
 
 ### 2. Set up environment variables
-Create a `.env` file in the root directory and add the following:
+Create a `.env` file in the root directory:
 ```env
 # Database
-DATABASE_URL="postgresql://postgres:postgres@localhost:5432/mentor"
+DATABASE_URL="mongodb+srv://<username>:<password>@<cluster>.mongodb.net/mentor?retryWrites=true&w=majority"
 
 # JWT Secret for Auth
-JWT_SECRET="your_super_secret_jwt_key_123"
+JWT_SECRET="your_super_secret_jwt_key"
 
-# Vapi (Voice AI)
-NEXT_PUBLIC_VAPI_PUBLIC_KEY="your_vapi_public_key"
+# App URL
+NEXT_PUBLIC_APP_URL="http://localhost:3000"
+
+# Google Gemini API Key (server-side only)
+GEMINI_API_KEY="your_gemini_api_key"
 ```
 
 ### 3. Initialize the database
 ```bash
+npx prisma generate
 npx prisma db push
 ```
 
@@ -50,12 +58,10 @@ npm run dev
 
 The app will be available at `http://localhost:3000`.
 
-## Architecture Decisions & Assignment Criteria Met
-
-- **Strict Custom Auth**: Kept strictly to simple custom JWT (Email/Password) without external providers like OAuth or Magic Links to perfectly adhere to the prompt's strict requirements.
-- **Dynamic Voice Loop**: Delegated real-time WebRTC audio handling and LLM latency optimization to **Vapi.ai**. The conversational loop is entirely unscripted—no hardcoded question banks. The AI listens, pushes back, and asks deep follow-ups based *only* on candidate answers.
-- **Bonus Feature: LangGraph Pipeline**: We implemented the requested LangGraph bonus! Instead of processing the evaluation with a single, fragile monolithic prompt, the final call transcript is processed through a robust **Multi-Node LangGraph State Machine**:
-  - `Node 1 (Evaluate Communication)`: Grades confidence and clarity.
-  - `Node 2 (Evaluate Technical)`: Grades problem-solving depth.
-  - `Node 3 (Synthesize Feedback)`: Merges scores, provides 3 actionable recommendations, and structures the exact JSON.
-- **Edge Case Handling**: Implemented custom unhandled promise rejection catching to silence Vapi's natural "ejection" WebRTC disconnect errors, ensuring a completely crash-free Next.js experience.
+## Key Routes
+- `/` — Landing page
+- `/dashboard` — Unified dashboard for Voice Interviews and Mock Test attempts
+- `/interview` & `/interview/[sessionId]` — Live Gemini voice interview room with real-time transcripts and Pause/Resume
+- `/mock-test` — 20-question technical MCQ mock test generator, quiz runner, and answer review
+- `/history` & `/reports` & `/report/[sessionId]` — Session history and detailed AI feedback reports
+- `/api/gemini/chat`, `/api/gemini/transcribe`, `/api/gemini/feedback`, `/api/gemini/mock-test` — Server-side Gemini endpoints
