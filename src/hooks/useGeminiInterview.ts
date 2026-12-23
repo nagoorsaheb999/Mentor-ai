@@ -140,10 +140,12 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
   const audioChunksRef = useRef<Blob[]>([]);
 
   const silenceTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const noSpeechNudgeTimerRef = useRef<NodeJS.Timeout | null>(null);
   const listenDelayTimerRef = useRef<NodeJS.Timeout | null>(null);
   const liveTranscribeTimerRef = useRef<NodeJS.Timeout | null>(null);
   const lastLiveChunkCountRef = useRef(0);
   const isLiveTranscribingRef = useRef(false);
+  const latestLiveTranscriptRef = useRef('');
   const voiceDetectedAtRef = useRef<number | null>(null);
   const committedUserTextRef = useRef('');
   const sessionFinalRef = useRef('');
@@ -274,6 +276,10 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
     if (silenceTimerRef.current) {
       clearTimeout(silenceTimerRef.current);
       silenceTimerRef.current = null;
+    }
+    if (noSpeechNudgeTimerRef.current) {
+      clearTimeout(noSpeechNudgeTimerRef.current);
+      noSpeechNudgeTimerRef.current = null;
     }
     voiceDetectedAtRef.current = null;
     if (recognitionRef.current) {
@@ -650,6 +656,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
     audioChunksRef.current = [];
     lastLiveChunkCountRef.current = 0;
     isLiveTranscribingRef.current = false;
+    latestLiveTranscriptRef.current = '';
     hasSpokenInTurnRef.current = false;
 
     const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
@@ -663,7 +670,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
       if (e.data.size > 0) audioChunksRef.current.push(e.data);
     };
 
-    // Periodic live transcription every 2.2s so user speech appears in Live Transcript in real time
+    // Fast 900ms live transcription loop so user speech appears in Live Transcript right away
     liveTranscribeTimerRef.current = setInterval(async () => {
       if (
         !isCallActiveRef.current ||
@@ -685,7 +692,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
 
       try {
         const partialBlob = new Blob(audioChunksRef.current, { type: mimeType });
-        if (partialBlob.size < 1500) return;
+        if (partialBlob.size < 1000) return;
 
         const formData = new FormData();
         formData.append('audio', partialBlob, 'live.webm');
@@ -697,7 +704,9 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
         if (res.ok && statusRef.current === 'listening' && !isProcessingTurnRef.current) {
           const data = await res.json();
           if (data.text && data.text.trim()) {
-            upsertLiveTranscript('user', data.text.trim(), 'partial');
+            const clean = data.text.trim();
+            latestLiveTranscriptRef.current = clean;
+            upsertLiveTranscript('user', clean, 'partial');
           }
         }
       } catch {
@@ -705,7 +714,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
       } finally {
         isLiveTranscribingRef.current = false;
       }
-    }, 2200);
+    }, 900);
 
     recorder.onstop = async () => {
       if (liveTranscribeTimerRef.current) {
@@ -715,8 +724,19 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
       if (!isCallActiveRef.current || isProcessingTurnRef.current || isPausedRef.current) {
         return;
       }
+
+      const hasNewChunks = audioChunksRef.current.length > lastLiveChunkCountRef.current;
+      if (!hasNewChunks && latestLiveTranscriptRef.current) {
+        void requestAIReply(latestLiveTranscriptRef.current);
+        return;
+      }
+
       const blob = new Blob(audioChunksRef.current, { type: mimeType });
-      if (blob.size < 1500) {
+      if (blob.size < 1000) {
+        if (latestLiveTranscriptRef.current) {
+          void requestAIReply(latestLiveTranscriptRef.current);
+          return;
+        }
         if (isCallActiveRef.current && !isPausedRef.current) startListeningRef.current();
         return;
       }
@@ -734,13 +754,18 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
         });
         if (res.ok) {
           const data = await res.json();
-          if (data.text && data.text.trim()) {
-            void requestAIReply(data.text.trim());
+          const finalText = (data.text && data.text.trim()) || latestLiveTranscriptRef.current;
+          if (finalText) {
+            void requestAIReply(finalText);
             return;
           }
         }
       } catch (err) {
         console.error('Fallback transcription failed:', err);
+        if (latestLiveTranscriptRef.current) {
+          void requestAIReply(latestLiveTranscriptRef.current);
+          return;
+        }
       }
 
       if (isCallActiveRef.current && !isPausedRef.current) {
@@ -748,7 +773,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
       }
     };
 
-    recorder.start(250);
+    recorder.start(200);
   }, [getToken, requestAIReply, updateStatus, upsertLiveTranscript]);
 
   const startListening = useCallback(() => {
@@ -766,6 +791,29 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
     const SpeechRec = speechRecUnsupportedRef.current ? null : getSpeechRecognitionCtor();
     if (!SpeechRec) {
       startFallbackRecorder();
+    }
+
+    // If the user remains completely silent for 10s, Alex politely encourages them to answer
+    if (noSpeechNudgeTimerRef.current) {
+      clearTimeout(noSpeechNudgeTimerRef.current);
+    }
+    noSpeechNudgeTimerRef.current = setTimeout(() => {
+      if (
+        isCallActiveRef.current &&
+        !isPausedRef.current &&
+        statusRef.current === 'listening' &&
+        !isProcessingTurnRef.current &&
+        !hasSpokenInTurnRef.current &&
+        !isMutedRef.current
+      ) {
+        void requestAIReply(
+          'The candidate has been silent for a moment. Gently and politely check in in 1 short, warm sentence—for example inviting them to share their answer when ready or ask for a hint.',
+          { hideFromTranscript: true }
+        );
+      }
+    }, 10000);
+
+    if (!SpeechRec) {
       return;
     }
 
@@ -802,6 +850,10 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
 
       if (liveText) {
         hasSpokenInTurnRef.current = true;
+        if (noSpeechNudgeTimerRef.current) {
+          clearTimeout(noSpeechNudgeTimerRef.current);
+          noSpeechNudgeTimerRef.current = null;
+        }
         upsertLiveTranscript('user', liveText, 'partial');
 
         if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
@@ -924,7 +976,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
         if (level > 14 && !hasSpokenInTurnRef.current) {
           if (!voiceDetectedAtRef.current) {
             voiceDetectedAtRef.current = Date.now();
-          } else if (Date.now() - voiceDetectedAtRef.current > 2500) {
+          } else if (Date.now() - voiceDetectedAtRef.current > 1200) {
             speechRecUnsupportedRef.current = true;
             const deadRec = recognitionRef.current;
             recognitionRef.current = null;
@@ -948,6 +1000,10 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
       if (!recognitionRef.current && statusRef.current === 'listening' && !isMutedRef.current) {
         if (level > 12) {
           hasSpokenInTurnRef.current = true;
+          if (noSpeechNudgeTimerRef.current) {
+            clearTimeout(noSpeechNudgeTimerRef.current);
+            noSpeechNudgeTimerRef.current = null;
+          }
           if (silenceTimerRef.current) {
             clearTimeout(silenceTimerRef.current);
             silenceTimerRef.current = null;
