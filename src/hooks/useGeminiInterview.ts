@@ -728,7 +728,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
       } finally {
         isLiveTranscribingRef.current = false;
       }
-    }, 900);
+    }, 600);
 
     recorder.onstop = async () => {
       if (liveTranscribeTimerRef.current) {
@@ -739,8 +739,9 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
         return;
       }
 
-      const hasNewChunks = audioChunksRef.current.length > lastLiveChunkCountRef.current;
-      if (!hasNewChunks && latestLiveTranscriptRef.current) {
+      const hasSignificantNewAudio =
+        audioChunksRef.current.length - lastLiveChunkCountRef.current > 3;
+      if (!hasSignificantNewAudio && latestLiveTranscriptRef.current) {
         void requestAIReply(latestLiveTranscriptRef.current);
         return;
       }
@@ -787,7 +788,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
       }
     };
 
-    recorder.start(200);
+    recorder.start(150);
   }, [getToken, requestAIReply, updateStatus, upsertLiveTranscript]);
 
   const startListening = useCallback(() => {
@@ -984,14 +985,13 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
       const level = isMutedRef.current ? 0 : Math.min(100, Math.round((avg / 128) * 100));
       setMicLevel(level);
 
-      // If SpeechRecognition is active but silent while mic clearly detects voice for >2.5s,
-      // auto-switch to MediaRecorder + Gemini live transcription!
+      // If SpeechRecognition is active but hasn't produced text after 2.2s of voice,
+      // switch to MediaRecorder for this turn without permanently disabling SpeechRecognition
       if (recognitionRef.current && statusRef.current === 'listening' && !isMutedRef.current) {
         if (level > 14 && !hasSpokenInTurnRef.current) {
           if (!voiceDetectedAtRef.current) {
             voiceDetectedAtRef.current = Date.now();
-          } else if (Date.now() - voiceDetectedAtRef.current > 1200) {
-            speechRecUnsupportedRef.current = true;
+          } else if (Date.now() - voiceDetectedAtRef.current > 2200) {
             const deadRec = recognitionRef.current;
             recognitionRef.current = null;
             deadRec.onresult = null;
