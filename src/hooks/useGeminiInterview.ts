@@ -570,13 +570,15 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
         return;
       }
 
+      const isHiddenTurn = Boolean(options?.hideFromTranscript);
+      const turnMsgIndex = messagesRef.current.length;
       if (userMessage && userMessage.trim()) {
         const cleanUser = userMessage.trim();
         if (isUserGoodbye(cleanUser)) {
           pendingEndAfterReplyRef.current = true;
         }
         messagesRef.current.push({ role: 'user', content: cleanUser });
-        if (!options?.hideFromTranscript) {
+        if (!isHiddenTurn) {
           upsertLiveTranscript('user', cleanUser, 'final');
           void persistTranscriptEntry('candidate', cleanUser);
         }
@@ -651,6 +653,13 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
 
           // Finalize Alex's transcript entry after he finishes speaking
           upsertLiveTranscript('assistant', finalReply, 'final');
+          if (isHiddenTurn && messagesRef.current[turnMsgIndex]) {
+            // Replace internal resume/nudge instruction with neutral context so Alex won't repeat "Welcome back" on later turns
+            messagesRef.current[turnMsgIndex] = {
+              role: 'user',
+              content: '(Candidate is ready to continue.)',
+            };
+          }
           messagesRef.current.push({ role: 'assistant', content: finalReply });
           void persistTranscriptEntry('ai', finalReply);
 
@@ -1235,7 +1244,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
             content: e.transcript || e.text,
           }));
           await requestAIReply(
-            `I am back to resume the interview from where we left off. Please welcome me back warmly as ${candidateName} and continue with the next relevant question or follow-up.`,
+            `I am back to resume the interview from where we left off. Say "Welcome back ${candidateName}!" ONCE right now and continue with the next relevant question. Do NOT say "Welcome back" in future turns.`,
             { hideFromTranscript: true }
           );
         } else {
@@ -1285,7 +1294,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
       unlockSpeechSynthesis();
       updateStatus('thinking');
       await requestAIReply(
-        `I have resumed the interview. Please greet me with "Welcome back${candidateName ? ` ${candidateName}` : ''}!" and smoothly continue from where we paused.`,
+        `I have resumed the interview. Say "Welcome back${candidateName ? ` ${candidateName}` : ''}!" ONCE right now and smoothly continue from where we paused. Do NOT say "Welcome back" in future turns.`,
         { hideFromTranscript: true }
       );
     },
