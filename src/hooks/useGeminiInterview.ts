@@ -49,6 +49,8 @@ interface SpeechRecognitionLike {
   interimResults: boolean;
   maxAlternatives: number;
   lang: string;
+  onsoundstart?: (() => void) | null;
+  onspeechstart?: (() => void) | null;
   onresult: ((event: SpeechRecognitionEventLike) => void) | null;
   onerror: ((event: { error: string }) => void) | null;
   onend: (() => void) | null;
@@ -300,7 +302,10 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
 
       // Smooth word-by-word reveal for live user transcript (mirrors Alex's word-by-word flow)
       userTargetTextRef.current = clean;
-      const targetWords = clean.split(/\s+/);
+      const targetWords = clean.split(/\s+/).filter(Boolean);
+      if (userDisplayedWordCountRef.current > targetWords.length) {
+        userDisplayedWordCountRef.current = targetWords.length;
+      }
 
       if (targetWords.length <= userDisplayedWordCountRef.current + 1) {
         userDisplayedWordCountRef.current = targetWords.length;
@@ -730,7 +735,26 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
     }
   }, [requestAIReply]);
 
-  const startFallbackRecorder = useCallback(() => {
+  const startFallbackRecorder = useCallback(async () => {
+    if (!isCallActiveRef.current || isPausedRef.current) return;
+
+    if (!streamRef.current && typeof navigator !== 'undefined' && navigator.mediaDevices) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        streamRef.current = stream;
+      } catch (err) {
+        console.error('Fallback mic access failed:', err);
+        setError('Microphone access is required for the live voice interview.');
+        return;
+      }
+    }
+
     const stream = streamRef.current;
     if (!stream || !isCallActiveRef.current || isPausedRef.current) return;
 
@@ -898,7 +922,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
 
     const SpeechRec = speechRecUnsupportedRef.current ? null : getSpeechRecognitionCtor();
     if (!SpeechRec) {
-      startFallbackRecorder();
+      void startFallbackRecorder();
     }
 
     // If the user remains completely silent for 10s, Alex politely encourages them to answer
@@ -932,8 +956,21 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
     recognition.lang = getPreferredEnglishLocale();
     recognitionRef.current = recognition;
 
+    recognition.onsoundstart = () => {
+      if (!isMutedRef.current && statusRef.current === 'listening') {
+        setMicLevel(45);
+      }
+    };
+
+    recognition.onspeechstart = () => {
+      if (!isMutedRef.current && statusRef.current === 'listening') {
+        setMicLevel(75);
+      }
+    };
+
     recognition.onresult = (event: SpeechRecognitionEventLike) => {
       if (isMutedRef.current || statusRef.current !== 'listening') return;
+      setMicLevel(70);
 
       // Rebuild current session final + interim cleanly from event.results to avoid duplicates/drops
       let finals = '';
@@ -995,11 +1032,12 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
         } catch {
           // Ignore
         }
-        startFallbackRecorder();
+        void startFallbackRecorder();
       }
     };
 
     recognition.onend = () => {
+      setMicLevel(0);
       // Preserve everything recognized in this session before restarting
       const carried = [sessionFinalRef.current, sessionInterimRef.current]
         .filter(Boolean)
@@ -1030,7 +1068,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
             } catch {
               speechRecUnsupportedRef.current = true;
               recognitionRef.current = null;
-              startFallbackRecorder();
+              void startFallbackRecorder();
             }
           }
         }, 120);
@@ -1040,7 +1078,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
     try {
       recognition.start();
     } catch {
-      startFallbackRecorder();
+      void startFallbackRecorder();
     }
   }, [
     commitUserSpeech,
@@ -1170,25 +1208,32 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
         updateStatus('connecting');
         unlockSpeechSynthesis();
 
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        });
-
-        streamRef.current = stream;
-        isCallActiveRef.current = true;
-        setIsCallActive(true);
-
         systemPromptRef.current = buildFullSystemPrompt(
           jobRole,
           interviewType,
           candidateName,
           experienceLevel
         );
-        startMicMonitor(stream);
+
+        const hasSpeechRec = getSpeechRecognitionCtor() !== null;
+        if (!hasSpeechRec) {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+          });
+          streamRef.current = stream;
+          startMicMonitor(stream);
+        } else {
+          // Probe mic permission once then immediately release stream so SpeechRecognition gets exclusive access
+          const probe = await navigator.mediaDevices.getUserMedia({ audio: true });
+          probe.getTracks().forEach((t) => t.stop());
+        }
+
+        isCallActiveRef.current = true;
+        setIsCallActive(true);
 
         if (priorEntries && priorEntries.length > 0) {
           setTranscript(priorEntries);
