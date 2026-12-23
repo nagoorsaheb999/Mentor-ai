@@ -465,6 +465,9 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
   }, []);
 
   const startListeningRef = useRef<() => void>(() => {});
+  const requestAIReplyRef = useRef<
+    (userMessage?: string, options?: { hideFromTranscript?: boolean }) => Promise<void>
+  >(async () => {});
 
   const requestAIReply = useCallback(
     async (userMessage?: string, options?: { hideFromTranscript?: boolean }) => {
@@ -612,6 +615,10 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
     ]
   );
 
+  useEffect(() => {
+    requestAIReplyRef.current = requestAIReply;
+  }, [requestAIReply]);
+
   const commitUserSpeech = useCallback(() => {
     if (silenceTimerRef.current) {
       clearTimeout(silenceTimerRef.current);
@@ -701,6 +708,13 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
           headers: { Authorization: `Bearer ${token}` },
           body: formData,
         });
+        if (res.status === 404 || res.status === 401) {
+          if (liveTranscribeTimerRef.current) {
+            clearInterval(liveTranscribeTimerRef.current);
+            liveTranscribeTimerRef.current = null;
+          }
+          return;
+        }
         if (res.ok && statusRef.current === 'listening' && !isProcessingTurnRef.current) {
           const data = await res.json();
           if (data.text && data.text.trim()) {
@@ -806,7 +820,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
         !hasSpokenInTurnRef.current &&
         !isMutedRef.current
       ) {
-        void requestAIReply(
+        void requestAIReplyRef.current(
           'The candidate has been silent for a moment. Gently and politely check in in 1 short, warm sentence—for example inviting them to share their answer when ready or ask for a hint.',
           { hideFromTranscript: true }
         );
