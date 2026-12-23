@@ -1131,7 +1131,8 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
         if (level > 14 && !hasSpokenInTurnRef.current) {
           if (!voiceDetectedAtRef.current) {
             voiceDetectedAtRef.current = Date.now();
-          } else if (Date.now() - voiceDetectedAtRef.current > 2500) {
+          } else if (Date.now() - voiceDetectedAtRef.current > 1500) {
+            speechRecUnsupportedRef.current = true;
             const deadRec = recognitionRef.current;
             recognitionRef.current = null;
             deadRec.onresult = null;
@@ -1320,7 +1321,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
 
   const sendTextTurn = useCallback(
     async (text: string) => {
-      if (!text.trim() || !isCallActiveRef.current || statusRef.current === 'paused') return;
+      if (!text.trim() || !isCallActiveRef.current || isPausedRef.current) return;
       stopAudioPlayback();
       await requestAIReply(text.trim());
     },
@@ -1328,7 +1329,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
   );
 
   const requestHint = useCallback(async () => {
-    if (!isCallActiveRef.current || isProcessingTurnRef.current || statusRef.current === 'paused') {
+    if (!isCallActiveRef.current || isProcessingTurnRef.current || isPausedRef.current) {
       return;
     }
     stopAudioPlayback();
