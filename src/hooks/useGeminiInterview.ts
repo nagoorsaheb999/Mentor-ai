@@ -1122,7 +1122,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
         if (level > 14 && !hasSpokenInTurnRef.current) {
           if (!voiceDetectedAtRef.current) {
             voiceDetectedAtRef.current = Date.now();
-          } else if (Date.now() - voiceDetectedAtRef.current > 3000) {
+          } else if (Date.now() - voiceDetectedAtRef.current > 1500) {
             const deadRec = recognitionRef.current;
             recognitionRef.current = null;
             deadRec.onresult = null;
@@ -1208,6 +1208,15 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
         updateStatus('connecting');
         unlockSpeechSynthesis();
 
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        streamRef.current = stream;
+
         systemPromptRef.current = buildFullSystemPrompt(
           jobRole,
           interviewType,
@@ -1215,25 +1224,9 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
           experienceLevel
         );
 
-        const hasSpeechRec = getSpeechRecognitionCtor() !== null;
-        if (!hasSpeechRec) {
-          const stream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              echoCancellation: true,
-              noiseSuppression: true,
-              autoGainControl: true,
-            },
-          });
-          streamRef.current = stream;
-          startMicMonitor(stream);
-        } else {
-          // Probe mic permission once then immediately release stream so SpeechRecognition gets exclusive access
-          const probe = await navigator.mediaDevices.getUserMedia({ audio: true });
-          probe.getTracks().forEach((t) => t.stop());
-        }
-
         isCallActiveRef.current = true;
         setIsCallActive(true);
+        startMicMonitor(stream);
 
         if (priorEntries && priorEntries.length > 0) {
           setTranscript(priorEntries);
