@@ -68,6 +68,14 @@ function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
   return win.SpeechRecognition || win.webkitSpeechRecognition || null;
 }
 
+function cleanLiveText(text: string): string {
+  return text
+    .replace(/\b(uh+|um+|ah+|er+)\b[,.]?/gi, ' ')
+    .replace(/\b(\w+)(?:\s+\1\b)+/gi, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function isUserGoodbye(text: string): boolean {
   const clean = text.trim().toLowerCase();
   return /\b(bye|goodbye|good bye|see you|take care|end (?:the |this )?(?:interview|call|session)|that'?s all|wrap up|we(?:'re| are) done|i(?:'m| am) done)\b/i.test(
@@ -212,7 +220,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
 
   const upsertLiveTranscript = useCallback(
     (role: 'assistant' | 'user', text: string, transcriptType: 'partial' | 'final') => {
-      const clean = text.trim();
+      const clean = role === 'user' ? cleanLiveText(text) : text.trim();
       if (!clean) return;
 
       setTranscript((prev) => {
@@ -991,7 +999,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
         if (level > 14 && !hasSpokenInTurnRef.current) {
           if (!voiceDetectedAtRef.current) {
             voiceDetectedAtRef.current = Date.now();
-          } else if (Date.now() - voiceDetectedAtRef.current > 2200) {
+          } else if (Date.now() - voiceDetectedAtRef.current > 3000) {
             const deadRec = recognitionRef.current;
             recognitionRef.current = null;
             deadRec.onresult = null;

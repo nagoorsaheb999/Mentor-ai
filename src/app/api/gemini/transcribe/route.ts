@@ -39,7 +39,7 @@ export async function POST(req: NextRequest) {
           {
             parts: [
               {
-                text: 'Transcribe the spoken words in this audio accurately. Return ONLY the verbatim transcript text with no extra commentary or labels. If there is no speech, return an empty string.',
+                text: 'Transcribe the spoken English in this audio accurately into clean, natural, well-punctuated text. Remove filler noises (such as "uh", "um", "ah") and accidental word stutters or immediate repetitions. Return ONLY the clean transcript text with no extra commentary or labels. If there is no clear speech, return an empty string.',
               },
               {
                 inlineData: {
