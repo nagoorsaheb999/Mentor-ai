@@ -86,6 +86,52 @@ function getPreferredEnglishLocale(): string {
   return 'en-US';
 }
 
+function encodeWav16k(chunks: Float32Array[], inputSampleRate: number): Blob {
+  let totalLength = 0;
+  for (const c of chunks) totalLength += c.length;
+
+  const merged = new Float32Array(totalLength);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.length;
+  }
+
+  const targetRate = 16000;
+  const ratio = inputSampleRate / targetRate;
+  const outputLength = Math.max(1, Math.floor(merged.length / ratio));
+  const buffer = new ArrayBuffer(44 + outputLength * 2);
+  const view = new DataView(buffer);
+
+  const writeStr = (pos: number, str: string) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(pos + i, str.charCodeAt(i));
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + outputLength * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, targetRate, true);
+  view.setUint32(28, targetRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, outputLength * 2, true);
+
+  let writePos = 44;
+  for (let i = 0; i < outputLength; i++) {
+    const srcIdx = Math.min(merged.length - 1, Math.floor(i * ratio));
+    const sample = Math.max(-1, Math.min(1, merged[srcIdx]));
+    view.setInt16(writePos, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+    writePos += 2;
+  }
+
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
 function cleanLiveText(text: string): string {
   return text
     .replace(/\b(uh+|um+|ah+|er+)\b[,.]?/gi, ' ')
@@ -169,6 +215,10 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
+  const pcmChunksRef = useRef<Float32Array[]>([]);
+  const pcmSampleRateRef = useRef(48000);
+  const pcmProcessorRef = useRef<ScriptProcessorNode | null>(null);
+  const isPcmRecordingRef = useRef(false);
 
   const silenceTimerRef = useRef<NodeJS.Timeout | null>(null);
   const noSpeechNudgeTimerRef = useRef<NodeJS.Timeout | null>(null);
@@ -392,6 +442,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
       }
     }
     mediaRecorderRef.current = null;
+    isPcmRecordingRef.current = false;
   }, []);
 
   const cleanupAll = useCallback(() => {
@@ -406,6 +457,14 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
     if (rafRef.current) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
+    }
+    if (pcmProcessorRef.current) {
+      try {
+        pcmProcessorRef.current.disconnect();
+      } catch {
+        // Ignore
+      }
+      pcmProcessorRef.current = null;
     }
     if (audioCtxRef.current) {
       audioCtxRef.current.close().catch(() => {});
@@ -722,15 +781,78 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
     requestAIReplyRef.current = requestAIReply;
   }, [requestAIReply]);
 
+  const commitPcmTurn = useCallback(async () => {
+    const myTurnId = turnIdRef.current;
+    isPcmRecordingRef.current = false;
+    if (liveTranscribeTimerRef.current) {
+      clearInterval(liveTranscribeTimerRef.current);
+      liveTranscribeTimerRef.current = null;
+    }
+
+    const hasSignificantNewAudio =
+      pcmChunksRef.current.length - lastLiveChunkCountRef.current > 2;
+    if (!hasSignificantNewAudio && latestLiveTranscriptRef.current) {
+      void requestAIReply(latestLiveTranscriptRef.current);
+      return;
+    }
+
+    if (pcmChunksRef.current.length === 0) {
+      if (latestLiveTranscriptRef.current) {
+        void requestAIReply(latestLiveTranscriptRef.current);
+      } else if (isCallActiveRef.current && !isPausedRef.current) {
+        startListeningRef.current();
+      }
+      return;
+    }
+
+    const wavBlob = encodeWav16k(pcmChunksRef.current, pcmSampleRateRef.current);
+    const token = getToken();
+    if (!token) return;
+
+    try {
+      updateStatus('thinking');
+      const formData = new FormData();
+      formData.append('audio', wavBlob, 'speech.wav');
+      const lastAiMsg = [...messagesRef.current].reverse().find((m) => m.role === 'assistant');
+      if (lastAiMsg?.content) {
+        formData.append('context', lastAiMsg.content);
+      }
+      const res = await fetch('/api/gemini/transcribe', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: formData,
+      });
+      if (myTurnId !== turnIdRef.current) return;
+      if (res.ok) {
+        const data = await res.json();
+        const finalText = (data.text && data.text.trim()) || latestLiveTranscriptRef.current;
+        if (finalText) {
+          void requestAIReply(finalText);
+          return;
+        }
+      }
+    } catch (err) {
+      console.error('Final WAV transcription failed:', err);
+      if (latestLiveTranscriptRef.current) {
+        void requestAIReply(latestLiveTranscriptRef.current);
+        return;
+      }
+    }
+
+    if (isCallActiveRef.current && !isPausedRef.current) {
+      startListeningRef.current();
+    }
+  }, [getToken, requestAIReply, updateStatus]);
+
   const commitUserSpeech = useCallback(() => {
     if (silenceTimerRef.current) {
       clearTimeout(silenceTimerRef.current);
       silenceTimerRef.current = null;
     }
 
-    // If using MediaRecorder fallback, stop the recorder to trigger transcription & reply
-    if (!recognitionRef.current && mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
-      mediaRecorderRef.current.stop();
+    // If using live PCM WAV fallback, transcribe & submit immediately
+    if (!recognitionRef.current && isPcmRecordingRef.current) {
+      void commitPcmTurn();
       return;
     }
 
@@ -788,26 +910,17 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
     userTargetTextRef.current = '';
     userDisplayedWordCountRef.current = 0;
 
+    pcmChunksRef.current = [];
     audioChunksRef.current = [];
     lastLiveChunkCountRef.current = 0;
     isLiveTranscribingRef.current = false;
     latestLiveTranscriptRef.current = '';
     hasSpokenInTurnRef.current = false;
-
-    const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-      ? 'audio/webm;codecs=opus'
-      : 'audio/webm';
-
-    const recorder = new MediaRecorder(stream, { mimeType });
-    mediaRecorderRef.current = recorder;
-
-    recorder.ondataavailable = (e) => {
-      if (e.data.size > 0) audioChunksRef.current.push(e.data);
-    };
+    isPcmRecordingRef.current = true;
 
     const myTurnId = turnIdRef.current;
 
-    // Fast 500ms live transcription loop (only runs once real voice is detected and guarded by turnId)
+    // Fast 800ms live WAV transcription loop (valid finalized WAV every time, so words stream live!)
     liveTranscribeTimerRef.current = setInterval(async () => {
       if (
         myTurnId !== turnIdRef.current ||
@@ -817,7 +930,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
         isProcessingTurnRef.current ||
         isLiveTranscribingRef.current ||
         !hasSpokenInTurnRef.current ||
-        audioChunksRef.current.length <= lastLiveChunkCountRef.current
+        pcmChunksRef.current.length <= lastLiveChunkCountRef.current
       ) {
         return;
       }
@@ -826,14 +939,14 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
       if (!token) return;
 
       isLiveTranscribingRef.current = true;
-      lastLiveChunkCountRef.current = audioChunksRef.current.length;
+      lastLiveChunkCountRef.current = pcmChunksRef.current.length;
 
       try {
-        const partialBlob = new Blob(audioChunksRef.current, { type: mimeType });
-        if (partialBlob.size < 2500) return;
+        const partialWav = encodeWav16k(pcmChunksRef.current, pcmSampleRateRef.current);
+        if (partialWav.size < 4000) return;
 
         const formData = new FormData();
-        formData.append('audio', partialBlob, 'live.webm');
+        formData.append('audio', partialWav, 'live.wav');
         const lastAiMsg = [...messagesRef.current].reverse().find((m) => m.role === 'assistant');
         if (lastAiMsg?.content) {
           formData.append('context', lastAiMsg.content);
@@ -865,77 +978,8 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
       } finally {
         isLiveTranscribingRef.current = false;
       }
-    }, 500);
-
-    recorder.onstop = async () => {
-      if (liveTranscribeTimerRef.current) {
-        clearInterval(liveTranscribeTimerRef.current);
-        liveTranscribeTimerRef.current = null;
-      }
-      if (
-        myTurnId !== turnIdRef.current ||
-        !isCallActiveRef.current ||
-        isProcessingTurnRef.current ||
-        isPausedRef.current
-      ) {
-        return;
-      }
-
-      const hasSignificantNewAudio =
-        audioChunksRef.current.length - lastLiveChunkCountRef.current > 3;
-      if (!hasSignificantNewAudio && latestLiveTranscriptRef.current) {
-        void requestAIReply(latestLiveTranscriptRef.current);
-        return;
-      }
-
-      const blob = new Blob(audioChunksRef.current, { type: mimeType });
-      if (blob.size < 1000) {
-        if (latestLiveTranscriptRef.current) {
-          void requestAIReply(latestLiveTranscriptRef.current);
-          return;
-        }
-        if (isCallActiveRef.current && !isPausedRef.current) startListeningRef.current();
-        return;
-      }
-
-      const token = getToken();
-      if (!token) return;
-      try {
-        updateStatus('thinking');
-        const formData = new FormData();
-        formData.append('audio', blob, 'speech.webm');
-        const lastAiMsg = [...messagesRef.current].reverse().find((m) => m.role === 'assistant');
-        if (lastAiMsg?.content) {
-          formData.append('context', lastAiMsg.content);
-        }
-        const res = await fetch('/api/gemini/transcribe', {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${token}` },
-          body: formData,
-        });
-        if (res.ok) {
-          const data = await res.json();
-          const finalText = (data.text && data.text.trim()) || latestLiveTranscriptRef.current;
-          if (finalText) {
-            void requestAIReply(finalText);
-            return;
-          }
-        }
-      } catch (err) {
-        console.error('Fallback transcription failed:', err);
-        if (latestLiveTranscriptRef.current) {
-          void requestAIReply(latestLiveTranscriptRef.current);
-          return;
-        }
-      }
-
-      if (isCallActiveRef.current && !isPausedRef.current) {
-        startListeningRef.current();
-      }
-    };
-
-    recorder.start(150);
-  }, [getToken, requestAIReply, updateStatus, upsertLiveTranscript]);
+    }, 800);
+  }, [getToken, upsertLiveTranscript]);
 
   const startListening = useCallback(() => {
     if (!isCallActiveRef.current || isProcessingTurnRef.current || isPausedRef.current) {
@@ -1127,12 +1171,28 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     const ctx = new AudioCtx();
     audioCtxRef.current = ctx;
+    pcmSampleRateRef.current = ctx.sampleRate || 48000;
 
     const source = ctx.createMediaStreamSource(stream);
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 512;
     source.connect(analyser);
     analyserRef.current = analyser;
+
+    // Capture raw PCM samples in memory so we can emit 100% valid WAV chunks every 800ms
+    const processor = ctx.createScriptProcessor(4096, 1, 1);
+    const silentGain = ctx.createGain();
+    silentGain.gain.value = 0;
+    processor.onaudioprocess = (e) => {
+      if (isPcmRecordingRef.current && statusRef.current === 'listening' && !isMutedRef.current) {
+        const input = e.inputBuffer.getChannelData(0);
+        pcmChunksRef.current.push(new Float32Array(input));
+      }
+    };
+    source.connect(processor);
+    processor.connect(silentGain);
+    silentGain.connect(ctx.destination);
+    pcmProcessorRef.current = processor;
 
     const dataArray = new Uint8Array(analyser.frequencyBinCount);
 
@@ -1185,8 +1245,8 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
           }
         } else if (hasSpokenInTurnRef.current && !silenceTimerRef.current) {
           silenceTimerRef.current = setTimeout(() => {
-            if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
-              mediaRecorderRef.current.stop();
+            if (isPcmRecordingRef.current && statusRef.current === 'listening') {
+              void commitPcmTurn();
             }
           }, 5000);
         }
@@ -1196,7 +1256,7 @@ export function useGeminiInterview({ sessionId, getToken }: UseGeminiInterviewOp
     };
 
     rafRef.current = requestAnimationFrame(tick);
-  }, [startFallbackRecorder]);
+  }, [commitPcmTurn, startFallbackRecorder]);
 
   const buildFullSystemPrompt = useCallback(
     (jobRole: string, interviewType: string, candidateName: string, experienceLevel: string) =>
