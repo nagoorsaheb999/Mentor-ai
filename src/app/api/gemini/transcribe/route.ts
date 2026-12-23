@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import {
   authenticateRequest,
   GEMINI_API_BASE,
+  GEMINI_CHAT_MODEL,
   getGeminiApiKey,
 } from '@/lib/gemini';
 
@@ -28,7 +29,7 @@ export async function POST(req: NextRequest) {
     const mimeType = rawMime.split(';')[0].trim() || 'audio/webm';
     const apiKey = getGeminiApiKey();
 
-    const geminiUrl = `${GEMINI_API_BASE}/models/gemini-2.5-flash-lite:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const geminiUrl = `${GEMINI_API_BASE}/models/${GEMINI_CHAT_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
     const res = await fetch(geminiUrl, {
       method: 'POST',
@@ -62,7 +63,7 @@ export async function POST(req: NextRequest) {
     if (!res.ok) {
       const errText = await res.text();
       console.error('Gemini transcribe error:', res.status, errText);
-      return NextResponse.json({ error: 'Transcription failed' }, { status: res.status || 502 });
+      return NextResponse.json({ error: 'Transcription failed', details: errText }, { status: 502 });
     }
 
     const data = await res.json();
